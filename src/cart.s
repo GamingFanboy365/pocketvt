@@ -466,6 +466,9 @@ lc2:
 	strb r1,[r0]
 	ldr r0,=um_active		@ s.94: mapUMinit sets it for a UM6578 cart
 	strb r1,[r0]
+	ldr r0,=empty_PPU_R		@ s.103: mapVTinit points $2000 reads at $2002
+	ldr r1,=PPU_read_tbl
+	str r0,[r1]
 	bl_long um_hooks_off		@ s.94: and repoints two ppu.s calls
 	@ s.88: back to 1x CPU timing (VT369 $411C bit 7 patches the op costs)
 	stmfd sp!,{r0-r3,r12}

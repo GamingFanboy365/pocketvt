@@ -141,6 +141,10 @@ mapVTinit:
     ldr     r0, =vt_active
     mov     r1, #1
     strb    r1, [r0]
+    @ s.103: OneBus PPUs read $2000 (and $3000) as $2002 (ppu.s vt_ppu_r2000)
+    ldr     r0, =vt_ppu_r2000
+    ldr     r1, =PPU_read_tbl
+    str     r0, [r1]
 
     @ --- Install VT extra opcode handlers BEFORE vt_reset ------------
     @ Patches PHX/PLX/PHY/PLY/TAD/TDA/ADX/JMP-VT09 into op_table at
@@ -1252,6 +1256,8 @@ vt369_ppu_R:
 @ through the VT banks (vt_chr_read): vmdata_R runs first for the address
 @ increment and returns the old read buffer, then the buffer gets the byte.
 vt369_ppu_R_reg:
+    movs    r0, addy, lsl #20        @ s.103: $2000 itself reads as $2002
+    beq     vt369_stat_R
     and     r0, addy, #7
     cmp     r0, #2
     beq     vt369_stat_R
@@ -1285,11 +1291,14 @@ vt369_ppu_R_reg:
 vt369_stat_R:
     stmfd   sp!, {lr}
     adr     lr, 1f
-    ldr     pc, =PPU_R               @ r0 = $2002, side effects as usual
+    ldr     r0, =PPU_read_tbl        @ r0 = $2002, side effects as usual
+    ldr     pc, [r0, #8]             @ (also for $2000, s.103)
 1:  ldr     r2, =vt_op_dec_p
     ldr     r2, [r2]
     ldrb    r1, [m6502_pc]
     ldrb    r1, [r2, r1]
+    cmp     r1, #0x10                @ s.103: BPL, below
+    beq     3f
     cmp     r1, #0x29                @ AND #imm
     ldmnefd sp!, {pc}
     ldrb    r1, [m6502_pc, #3]
@@ -1302,6 +1311,27 @@ vt369_stat_R:
     movne   r2, #0xD0                @ the branch that is taken
     moveq   r2, #0xF0
     cmp     r1, r2
+    andeq   cycles, cycles, #CYC_MASK
+    ldmfd   sp!, {pc}
+
+@ s.103: LDA or BIT $2000/$2002 / BPL back to it, taken (bit 7 clear): the
+@ flag sets only at the vblank, a PPU event, so the slice ends as above.
+@ Tent's boot waits so with NMI off, ~10000 turns a NES frame at CPU x3
+@ until the finder's hack came 17 NES frames in (8-9 GBA frames each).
+@ Not BMI: this read has just cleared the flag.
+3:  tst     r0, #0x80
+    ldmnefd sp!, {pc}
+    ldrb    r1, [m6502_pc, #1]
+    cmp     r1, #0xFB                @ back 5 bytes, to the read
+    ldmnefd sp!, {pc}
+    ldrb    r1, [m6502_pc, #-1]
+    and     r1, r1, #0xE0
+    cmp     r1, #0x20                @ which reads $2000-$3FFF
+    ldmnefd sp!, {pc}
+    ldrb    r1, [m6502_pc, #-3]
+    ldrb    r1, [r2, r1]
+    cmp     r1, #0xAD                @ LDA abs
+    cmpne   r1, #0x2C                @ BIT abs
     andeq   cycles, cycles, #CYC_MASK
     ldmfd   sp!, {pc}
 

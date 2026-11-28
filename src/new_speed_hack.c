@@ -825,6 +825,12 @@ static bool find_idle_loop_run(const u8 *initpc, const u8 *lastbank, int hacknum
 }
 #endif
 
+/* s.103: always inline.  With vt_hb_find as a second caller GCC made it a
+ * function of its own, and its frame on A's search (vblank_handler_0 ->
+ * speedhack_manager -> find_idle_loop_run -> is_turn -> is_step, the
+ * deepest user-stack chain, with the vblank IRQ on top) took Funny Coins'
+ * lowest IWRAM stack 40-56 bytes down. */
+static inline __attribute__((always_inline))
 bool quickhackfinder(const u8 *initpc, const u8 *lastbank, int hacknum)
 {
 	const u8 *branchpc;
@@ -874,20 +880,27 @@ static int vt_hb_type(const u8 *pc)        /* branch 0-7 or JMP 8 the raw byte r
 	return (d & 0x1F) == 0x10 ? (d - 0x10) >> 5 : -1;
 }
 
+/* s.103: _D0y (6502.s) compares a taken BNE's length with A's (byte 12,
+ * set_cpu_hack) and with B's own (byte 16; 255, which no branch has, while B
+ * holds no BNE), so B may hold a BNE of any length beside A's.  Tent waits in
+ * a BNE *-30 loop and, when a sound starts, in a BNE *-7 loop on the sound
+ * CPU; with one length between them the first went unhacked. */
+#define VT_HB_D0Y_LEN2 16
+
 static void vt_hb_forget(void)
 {
 	_speedhack_pcb = 0;
 	_speedhack_pcb2 = 0;
 	speedhacks[2].hack_pc = 0;
+	((u8 *)(void *)_D0y)[VT_HB_D0Y_LEN2] = 0xFF;
 }
 
-/* B's slot back as it was: the plain handler, or for a BNE the default BNE
- * hack (set_cpu_hack keeps _D0y there, length 3) */
+/* B's handler back as it was: the plain one (for a BNE _D0y stays, as
+ * set_cpu_hack leaves it, and vt_hb_forget takes B's length out) */
 static void vt_hb_unpatch(const u8 *pb)
 {
 	const int n = vt_hb_type(pb);
-	if (n == 6) ((u8 *)(void *)_D0y)[12] = 3;
-	else if (n >= 0) op_table[*pb] = vt_sh_norm[n];     /* JMP: the cart's own (vto_jmp) */
+	if (n >= 0 && n != 6) op_table[*pb] = vt_sh_norm[n];     /* JMP: the cart's own (vto_jmp) */
 }
 
 static void vt_hb_apply(void)
@@ -896,17 +909,26 @@ static void vt_hb_apply(void)
 	const int n = vt_hb_type(pb);
 	if (n < 0) { vt_hb_forget(); return; }
 	op_table[*pb] = speedhackops[n];
-	if (n < 8) ((u8 *)speedhackops[n])[12] = (u8)(0x100 - pb[1]);   /* branch length, as set_cpu_hack */
+	if (n == 6) ((u8 *)(void *)_D0y)[VT_HB_D0Y_LEN2] = (u8)(0x100 - pb[1]);
+	else if (n < 8) ((u8 *)speedhackops[n])[12] = (u8)(0x100 - pb[1]);   /* branch length, as set_cpu_hack */
 }
 
 /* s.102: B on A's own raw opcode.  A branch handler compares the pc with
  * both slots under one patched length, so two branches share it when their
  * lengths are equal; op_vt_JMP_absy compares both JMPs with nothing patched.
  * Math Genius waits in two BNE *-4 loops ($81CD and $812B, one frame in
- * eight in the second), and B refused the second for its opcode. */
+ * eight in the second), and B refused the second for its opcode.  s.103: a
+ * BNE has B's own length (above), so any two BNEs share. */
 static int vt_hb_shares(const u8 *h, const u8 *pa)
 {
-	return *h == *pa && (vt_hb_type(h) == 8 || h[1] == pa[1]);
+	const int n = vt_hb_type(h);
+	return *h == *pa && (n == 8 || n == 6 || h[1] == pa[1]);
+}
+
+/* the hack is one find_idle_loop made (slot 3: B's own searches, below) */
+static int vt_hb_costly(const u8 *h)
+{
+	return h && (h == vt_isim_hack[0] || h == vt_isim_hack[1] || h == vt_isim_hack[2] || h == vt_isim_hack[3]);
 }
 
 /* a loop B may hold beside A (pa) */
@@ -950,13 +972,15 @@ void vt_hack_b_check(void)
 	 * frames each (23 fps seconds). */
 	const int replaced = old && pa && old != pa && old != speedhacks[0].hack_pc && old != speedhacks[1].hack_pc &&
 	                     vt_hb_last_par.cycles_per_iteration && vt_hb_fits(old, pa);
-	const int costly = replaced && (old == vt_isim_hack[0] || old == vt_isim_hack[1] || old == vt_isim_hack[2]);
+	const int costly = replaced && vt_hb_costly(old);
 	if (pb) {
 		if (pa == pb) {                      /* A took B's loop: B takes A's old one */
 			vt_hb_forget();
-			if (old && vt_hb_last_par.cycles_per_iteration && vt_hb_fits(old, pa))
+			if (old && vt_hb_last_par.cycles_per_iteration && vt_hb_fits(old, pa)) {
 				vt_hb_set(old, &vt_hb_last_par, vt_hb_last_incs);
-		} else if (costly && old != pb && pb != vt_isim_hack[0] && pb != vt_isim_hack[1] && pb != vt_isim_hack[2]) {
+				speedhacks[2].frames_hack_not_used = 8;   /* s.103: A left it 8 frames ago */
+			}
+		} else if (costly && old != pb && !vt_hb_costly(pb)) {
 			if (!pa || *pa != *pb) vt_hb_unpatch(pb);   /* a handler A shares stays */
 			vt_hb_forget();
 			vt_hb_set(old, &vt_hb_last_par, vt_hb_last_incs);
@@ -967,6 +991,7 @@ void vt_hack_b_check(void)
 		}
 	} else if (replaced) {
 		vt_hb_set(old, &vt_hb_last_par, vt_hb_last_incs);
+		speedhacks[2].frames_hack_not_used = 8;           /* s.103: as above */
 	}
 	vt_hb_last_a = pa;
 	vt_hb_last_par.cycles_per_iteration = 0;
@@ -976,6 +1001,48 @@ void vt_hack_b_check(void)
 		for (int k = 0; k < 16; k++) vt_hb_last_incs[k] = SPEEDHACK_INCS[i * 16 + k];
 		break;
 	}
+}
+
+/* s.103: quickhackfinder for B's searches, the result left in the slot.
+ * find_first_instruction takes the first backward branch ahead of the pc,
+ * which may close an inner loop the pc is not in: from Tent's main wait at
+ * $C513 it reaches the sound-CPU wait at $C51D-$C522 (A's loop), and B never
+ * took the main wait.  A loop that starts after the pc goes to the
+ * poll-loop and idle-loop finders instead, which follow the 6502's path. */
+static const u8 *vt_hb_find(const u8 *pc, const u8 *lastbank, int slot)
+{
+	speedhack_T *s = &speedhacks[slot];
+	s->hack_pc = 0;
+	if (!quickhackfinder(pc, lastbank, slot)) { s->hack_pc = 0; return 0; }
+	const u8 *h = s->hack_pc;
+	const int n = h ? vt_hb_type(h) : -1;
+	if (n >= 0 && n < 8 && h + 2 + (s8)h[1] > pc) {
+		s->hack_pc = 0;
+		if (!find_poll_loop(pc, lastbank, slot) && !find_idle_loop(pc, lastbank, slot)) { s->hack_pc = 0; return 0; }
+		h = s->hack_pc;
+	}
+	return h;
+}
+
+/* s.103: B's loop has gone unused for 8 frames or more (it was A's, and
+ * the game left it) while A holds another: look for a loop the 6502 spins
+ * in now, in slot 3 so B's own numbers stay as they are, and give B that one
+ * if it is neither slot's.  B keeps a loop only find_idle_loop finds
+ * (Math Genius' main loop, s.102) while it is away.  Tent left its title's
+ * wait for two loops at a level's start: A took the sound CPU wait, B kept
+ * the title's, and the main wait spun unhacked for ~32 NES frames, at CPU
+ * x3 two to three GBA frames each. */
+static void vt_hb_retarget(const u8 *pc, const u8 *lastbank)
+{
+	speedhack_T *s = &speedhacks[3];
+	const u8 *pa = _speedhack_pc2, *pb = _speedhack_pcb2;
+	const u8 *h = vt_hb_find(pc, lastbank, 3);
+	s->hack_pc = 0;
+	if (!h || h == pb || h == speedhacks[0].hack_pc || h == speedhacks[1].hack_pc || !vt_hb_fits(h, pa))
+		return;
+	if (*pa != *pb) vt_hb_unpatch(pb);   /* a handler A shares stays */
+	vt_hb_forget();
+	vt_hb_set(h, s, &SPEEDHACK_INCS[3 * 16]);
 }
 
 /* timeout.s vblank_handler_0, after call_quickhackfinder: pc is the 6502's
@@ -994,14 +1061,15 @@ void vt_hack_b_vblank(const u8 *pc, const u8 *lastbank)
 			/* s.102: a handler B shares with A stays */
 			if (!_speedhack_pc2 || *_speedhack_pc2 != *_speedhack_pcb2) vt_hb_unpatch(_speedhack_pcb2);
 			vt_hb_forget();
+			return;
 		}
+		if (b->frames_hack_not_used >= 8 && _speedhack_pc2 && !vt_hb_costly(_speedhack_pcb2) && !(++vt_hb_tick & 3))
+			vt_hb_retarget(pc, lastbank);
 		return;
 	}
 	const u8 *pa = _speedhack_pc2;
 	if (!pa || (++vt_hb_tick & 15)) return;
-	b->hack_pc = 0;
-	if (!quickhackfinder(pc, lastbank, 2)) { b->hack_pc = 0; return; }
-	const u8 *h = b->hack_pc;
+	const u8 *h = vt_hb_find(pc, lastbank, 2);
 	b->hack_pc = 0;
 	if (!vt_hb_fits(h, pa) || h == speedhacks[0].hack_pc || h == speedhacks[1].hack_pc) return;
 	vt_hb_set(h, 0, 0);

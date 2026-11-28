@@ -432,17 +432,29 @@ vblank_handler_0:
 	
 #if VT_MODE
 	@ s.98: the second idle-loop hack (new_speed_hack.c vt_hack_b_vblank)
-	mov r0,m6502_pc
-	ldr_ r1,lastbank
-	bl_long vt_hack_b_vblank
+	@ s.103: its searches simulate from the 6502's registers, as A's do
+	@ (speedhack_manager_regs, which runs only when A searches): the
+	@ values saved above, r5-r7 A/X/Y, r3 m6502_nz, r8 cycles
+	add r12,sp,#5*4
+	ldmia r12,{r0-r2}
+	ldr r12,=vt_isim_regs
+	stmia r12!,{r0-r2}
+	ldr r0,[sp,#3*4]
+	ldr r1,[sp,#8*4]
+	stmia r12,{r0,r1}
 
 	@ guide s.78e: the VT frame-end work (bands, split slots, palette) on the
 	@ EWRAM stack -- the vblank IRQ nests its own C work on top of whatever it
-	@ interrupts, and IWRAM leaves ~410-470 bytes of user stack.
+	@ interrupts, and IWRAM leaves ~410-470 bytes of user stack.  s.103: B's
+	@ searches too (vt_hb_retarget, vt_hb_find): on IWRAM they took Funny
+	@ Coins' lowest user stack 72 bytes down, to 36 above .bss.
 	mov r1,sp
 	cmp r1,#0x03000000
 	ldrhs sp,=vt_ewram_stack_top
 	str r1,[sp,#-4]!
+	mov r0,m6502_pc
+	ldr_ r1,lastbank
+	bl_long vt_hack_b_vblank
 	bl_long newframe_nes_vblank
 	ldr sp,[sp]
 #else

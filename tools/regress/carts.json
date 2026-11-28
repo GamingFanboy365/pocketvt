@@ -341,6 +341,18 @@
    "console": "VT369",
    "sound_hle": true,
    "ram": 4096
+  },
+  {
+   "id": "Tent",
+   "file": "Tent.nes",
+   "md5": "30641ea2f61e26f9d9ef41ac394e3fc0",
+   "size": 262160,
+   "mapper": "256.13",
+   "console": "VT369",
+   "sound_hle": true,
+   "state_sound": true,
+   "ram": 4096,
+   "note": "waits for vblank in LDA $2000 / BPL with NMI off, which a OneBus PPU reads as $2002 (s.103); A starts a level, Start does not. Its level-start loop waits on the sound CPU ($484D bit 2), so a -DVT369_SND_OFF build shows a black screen after A: the state session runs with sound on (state_sound)"
   }
  ],
  "controls": [

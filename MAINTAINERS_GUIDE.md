@@ -7304,3 +7304,214 @@ ewram_heap_end leaves 6.3-8.5K beyond a 28K raw state on every VT cart.
 
 Not verified: real hardware; a frame with three BG bases (no test cart has
 one); Math Genius past the first ~50 seconds of either version.
+
+## 103. Tent: $2000 reads as $2002; its boot and level start up to speed
+
+The user passed on a report that Tent (VT369, NES 2.0 mapper 256.13, 256K,
+CUBE Tech's encryption, CPU x3, the sound CPU HLE) "does start up, but i
+cannot start playing it because any button press won't start the game", and
+then that it runs too slow. 103a has the buttons, 103b the speed, 103c the
+results. Tent is in tools/regress/carts.json (31 carts now) and in the
+pocketvt_testroms.zip sent this session.
+
+### 103a. A OneBus PPU reads $2000 as $2002
+
+On main the title runs, but no button does anything. Furbtendulator starts a
+level when A is pressed on the title (Start does nothing there either). The
+reference's trace of 700 NES frames shows 4,076,688 `LDA $2000` against
+7,111 `LDA $2002`: Tent's main loop waits for vblank with NMI off in
+`$DB79 LDA $2000 / $DB7C BPL $DB79`, and Furbtendulator's
+PPU_OneBus::IntRead (OneBus.cpp, every OneBus PPU: VT03, VT32 and VT369 derive
+from it) returns the $2002 read, flag clears included, for register 0, with
+the comment "??? Wanted by Mole Whack". Its Addr is the address's low 12 bits,
+so $3000 reads the same way and $2008, $2010, ... stay open bus. PocketVT
+returned 0 (empty_PPU_R), the wait never ended, and the pad routine at $D783,
+which the main loop calls from $C4FE, never ran.
+
+mapVTinit now puts vt_ppu_r2000 (ppu.s, ROM) in PPU_read_tbl[0]: an address
+whose low 12 bits are 0 goes to the current $2002 handler (PPU_read_tbl[2]),
+anything else returns 0 as before. cart.s puts empty_PPU_R back on every cart
+load, so other mappers keep it; the UM6578 is not a OneBus chip
+(Furbtendulator's UM6578 PPU keeps the 2C02 reads) and mapUMinit does not
+install it. On a VT369, whose $3000-$3FFF is the nametable window,
+vt369_ppu_R_reg sends an exact $2000 to vt369_stat_R, which now calls the
+current $2002 handler directly instead of PPU_R (the same handler for $2002,
+and the one $2000 needs).
+
+Tent's level start waits on the sound CPU (`LDA $484D / AND #$04 / BNE *-7`
+at $C51D), so a -DVT369_SND_OFF build shows a black screen once A is
+pressed: carts.json gives it state_sound, as Battle Field (s.101).
+
+### 103b. Speed: the boot's vblank wait, and two BNE loops at a level's start
+
+With A pressed, the regression's speed session (Start at 100, 300 and 500,
+then Right for 60 frames and Right+A for 10, NES-keyed) ran 13 and 30 NES
+frames in its first two seconds and 41 and 29 in the two seconds after the
+level starts, 60 elsewhere (main: 14, 45 and 60 after, on the title, which it
+never leaves).
+
+The boot. NES frames 10-16 took 8-9 GBA frames each. The game waits for
+vblank in the $DB79 loop about 10,000 times a NES frame at CPU x3, and the
+VT369 read path for $2000 costs ~230 GBA cycles a read (ROM code with literal
+loads); find_hack's hack on $DB7C came at NES 16, after the finder's 8 unused
+frames. vt369_stat_R already ends the time slice when `LDA $2002 / AND #m /
+BNE|BEQ` will repeat (s.88); it now does the same for `LDA` or `BIT` of
+$2000-$3FFF followed by `BPL` back to it (offset -5), taken, i.e. with bit 7
+clear: the flag sets only at the vblank, a PPU event, which ends a slice
+anyway. Not BMI: the read has just cleared the flag, so the next turn leaves.
+The first two seconds: 30 and 60 NES frames.
+
+The level start. Tent leaves the title's wait at about NES 672 for a main wait
+
+    C513 LDA $9B / CMP #$0A / BCS $C531     ; leave when $9B >= 10
+    C519 LDA $6A / BEQ $C52B                ; $6A = 0: no sound to start
+    C51D LDA $484D / AND #$04 / BNE $C51D   ; wait for the sound CPU
+    C524 LDA #0 / STA $6A / JMP $C44C
+    C52B LDA $92 / CMP #2 / BNE $C513
+
+(opcodes decoded; CUBE Tech swaps bits 1 and 4). A's hack on $DB7C went
+unused, A searched at NES 680 and the vblank had landed in the sound wait, so
+A took $C522. B took A's old loop, the title's wait, which it keeps for 120
+unused frames, and could not have held $C52F anyway: both loops end in BNE,
+and the BNE handler had one patched branch length (s.98) while these are -7
+and -30. The main wait spun unhacked, at CPU x3 two to three GBA frames a NES
+frame, until A's sound wait had gone unused for 8 frames (NES 704). Three
+changes:
+
+_D0y (6502.s) compares a taken BNE's length with A's (byte 12, set_cpu_hack)
+and then with B's own (byte 16, `cmnne r0,#255`; 255 means none, as no
+branch is 255 bytes back), so B holds a BNE of any length beside A's BNE
+(vt_hb_shares, vt_hb_apply). vt_hb_forget and cpuhack_reset put 255 back;
+B never touches byte 12 any more. It costs one ARM cycle per taken BNE on
+every cart (_D0y is the BNE handler whenever the default BNE hack is in).
+
+B looks again while its loop has gone unused for 8 frames or more and is not
+a find_idle_loop find (vt_hb_costly: B keeps Math Genius' main loop through
+its idle phase, s.102): every 4th frame, into slot 3 (speedhacks[3], unused
+until now) so B's live numbers stay until it switches, and it takes a loop
+that neither slot holds and that fits beside A (vt_hb_retarget). A loop B
+inherits from A starts at 8 unused frames, since A searched because it had
+gone unused that long.
+
+B's searches (vt_hb_find, for that one and for the search of an empty B
+every 16th frame) check what find_first_instruction gave: it takes the first
+backward branch within 16 bytes ahead of the pc, and from $C513 that is the
+sound wait's $C522, whose loop starts after the pc. Such a loop goes to
+find_poll_loop and find_idle_loop instead, which follow the 6502's path from
+the pc. A's search is unchanged (a sample just before a loop the game is about
+to enter has always given A that loop). And vblank_handler_0 stores the 6502's
+registers for B's simulations (vt_isim_regs), which until now only A's
+search stored (speedhack_manager_regs), so B's find_idle_loop could start
+from an older frame's A, X, Y and flags.
+
+With the three, B took $C52F at NES 680, in the vblank in which A took the
+sound wait, and the two seconds read 49 and 59: what is left is A's 8 frames
+before it looks at all. Over the 50 s session the speed check counts 2898 NES
+frames (main 2879, on its title).
+
+The IWRAM user stack. spmin from power-on with the speed session's keys (by
+GBA frame, 64 after the NES frame) over 90M steps put Funny Coins' lowest point at 0x03007B5C with B's searches on
+the IWRAM stack (main: 0x03007BA4 over the same run; `__bss_end__` is
+0x03007B38 on build_pvt now), so vt_hack_b_vblank runs inside the switch to
+the EWRAM stack that newframe_nes_vblank already had. That gave 0x03007B6C,
+and spmin's new CHAIN=1, which prints the code-like words on the stack at the
+lowest point (return addresses, for addr2line), showed A's search under it,
+unchanged code:
+vblank_handler_0, call_quickhackfinder, speedhack_manager, quickhackfinder,
+find_idle_loop_run, is_turn, is_step, then the vblank IRQ's spriteinit on
+top. With vt_hb_find as a second caller GCC had stopped folding
+quickhackfinder's tail call into find_idle_loop and kept a frame for it, 40
+bytes; it is always_inline now, and the lowest point is 0x03007BB0 (Tent:
+0x03007C0C, main 0x03007BEC). The deepest chain is A's simulation with an
+interrupt on top, as in s.100; which instruction the IRQ lands on decides
+the last 50 bytes, so a longer run can go lower (s.102 measured 0x03007B8C
+on Funny Coins over 160M steps).
+
+### 103c. Results
+
+Tent against Furbtendulator (compare_furb, A at NES 320-330, both
+toolchains): 100.00 at NES 100 and 300 (the title), 99.90 at 340, 400, 600
+and 900, where main shows the title (99.90 is 37 pixels: the player, an 8x16
+sprite in the enhanced renderer, $201E = $0B, sits one GBA row above the
+reference's, the sprite scaling's row against the BG's line decimation, not
+traced further). The regression's play session gains 55.9-56.2 points at
+NES 700-1400 (main: the title). Speed over its 50 s, NES frames a second:
+30 and 60 to start, 60 on the title and in play, 49 and 59 in the two
+seconds after a level starts.
+
+`regress.py` against main (6dd3b44) on both toolchains, all 31 carts
+(regress_out/20261128-113900): 4 FAIL, 12 WARN, 46 PASS rows. Both FAILs are
+this change's intended effect, explained below; nothing else moved NES RAM.
+
+| Cart | Toolchain | Verdict | ref | speed | state |
+|---|---|---|---|---|---|
+| Math_Genius_512K | both | FAIL | WARN | PASS | FAIL |
+| Tent | both | FAIL | PASS | WARN | FAIL |
+| Football_Training_VT03 | devkitARM | WARN | PASS | PASS | WARN |
+| Football_Training_VT03 | build_pvt | WARN | WARN | PASS | WARN |
+| Football_Training_VT369 | build_pvt | WARN | WARN | PASS | PASS |
+| Jewel_Master_VT369 | build_pvt | WARN | PASS | PASS | WARN |
+| Sky_Fighter_VT09 | both | WARN | PASS | PASS | WARN |
+| Star_Ally_UM6578 | build_pvt | WARN | WARN | PASS | PASS |
+| Star_Ally_VT03 | devkitARM | WARN | WARN | PASS | WARN |
+| Star_Ally_VT03 | build_pvt | WARN | WARN | PASS | PASS |
+| Time_Pilot | devkitARM | WARN | PASS | PASS | WARN |
+| VG_Pocket_VT09 | both | WARN | PASS | PASS | WARN |
+| every other row (46) | | PASS | PASS | PASS | PASS |
+
+Tent: main never leaves the title, so its NES RAM differs from NES 700 (the
+first A is at 650), with the speed hacks on or off; the speed WARN is main's
+60 on its title against this core's level start (49 at worst, mean 59.74).
+
+Math Genius 512K: four NES RAM bytes at all 15 frames, from NES 60 on
+($000A, $000B, $0041, $0043), the same with -DVT_NO_SPEEDHACK. In its first
+60 frames on the reference it reads no $2000 and polls $2002 49,322 times,
+so the BPL rule of 103b moved it. nmi_count by NES frame: main
+52 at NES 60, this core 54, one a frame after that on both; main loses the
+two between NES 0 and 40. The likely path, not traced read by read:
+PocketVT's vblank handler suppresses the flag and the NMI for a $2002 read in
+the last timestamp before the vblank (stat_R_suppressvbl, timeout.s), a busy
+BPL wait can land there, and the rule leaves the wait at its first read of a
+slice. $000B, a frame counter, is 3
+behind Furbtendulator's on main and 1 behind on this core at every one of the
+15 frames (NES 60: $2F, $31, reference $32). The rest of its RAM is far from
+the reference on both cores (78-257 bytes a frame, the same count for both
+through NES 900, 9 more on this core at 1000-1400). Its pictures are within
+-0.09 and +0.13 of main's at the reference frames; speed 57.67 to 58.04 on
+build_pvt (57.65 to 57.96 on devkitARM), the boot 15 and 30 to 27-30 and 60
+NES frames, its worst second 47 to 43 (one second at 43 where main had two at
+49).
+
+The WARNs, all of kinds seen before. Football Training VT03 on both: 4-7
+pixels at NES 450 and, on devkitARM, 274 at 1000, one display-phase frame on
+build_pvt, RAM equal; build_pvt's play reference within -0.07 and +0.25.
+Football Training VT369 on build_pvt: -0.06 at 700, sound-on drift; its
+state check is equal. Jewel Master VT369 on build_pvt: three stack bytes at
+3 frames, equal with -DVT_NO_SPEEDHACK (the finder's GBA-time race, s.97e),
+as in s.102. Sky Fighter VT09 on both: the 163 pixels at NES 450 of s.102.
+Star Ally UM6578 on build_pvt: its known drift (+6.25 at play 450). Star Ally
+VT03: display-phase frames, 2307 pixels at NES 900 on devkitARM, RAM equal at
+all 15 frames on both toolchains; play reference -0.47 at 200 and +1.17 at
+1000 on build_pvt. Time Pilot on devkitARM: its transition frame at NES 120
+(s.97f, on build_pvt in s.102). VG Pocket on both: its launch race at NES
+~827-902 (carts.json).
+
+Speed elsewhere, main to this core (build_pvt; devkitARM within 0.3): Sky
+Fighter 57.65 to 58.70, worst second 26 to 38 (B now finds its second loop
+sooner); Funny Coins 57.87 to 58.20; Jumper 59.33 to 59.59 (devkitARM 59.61
+to 59.33, worst second 55 to 54); Math Genius 256K 48.74 to 48.59; every
+other cart equal or up.
+
+The smoke ROMs pass on both toolchains, the RAM-address lint is clean, there
+are no ROMs in git, and the 13 diagnostic defines build. Memory: IWRAM
+`__bss_end__` 0x03007B28 to 0x03007B38 on build_pvt (+16: _D0y's
+instruction and the alignment of .data after it), unchanged at 0x03007B28 on
+devkitARM, where the IWRAM overlay region lost those 4 bytes (1388, vt_ovl.s
+1368: 20 free); EWRAM `__end__` unchanged; the core 158288 to 159040 bytes on
+build_pvt and 158076 to 158812 on devkitARM. The lowest user stack, spmin
+over 90M steps with the speed session's keys: 103b.
+
+Not verified: real hardware; Tent past its first level and the 50 s session;
+a cart that reads $2000 for anything but a vblank wait (no other test cart's
+NES RAM moved, but that only says no read of it mattered); `LDA $2000` waits on VT02/VT03/VT09 chips,
+which get the status but not the BPL rule (no test cart has one).

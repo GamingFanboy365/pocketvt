@@ -1036,6 +1036,7 @@ _D0y:
 	beq nobranch
 	ldrsb r0,[m6502_pc],#1
 	cmp r0,#-4
+	cmnne r0,#255		@ s.103: slot B's own BNE length (byte 16; 255 = none)
 	beq dobranchhackbne
 	and r1,m6502_pc,#0xFF00
 	add m6502_pc,m6502_pc,r0
