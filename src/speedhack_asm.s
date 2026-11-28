@@ -107,6 +107,9 @@ cpuhack_reset:
 	@ Safe for VT carts with encryption disabled (sub < 12): the rebuild
 	@ does an identity copy, leaving the stock handlers in place.
 	@ ------------------------------------------------------------------
+	ldr r0,=_D0y
+	mov r1,#0xFF
+	strb r1,[r0,#16]	@ s.103: no slot B BNE length (new_speed_hack.c)
 	ldr r0,=vt_active
 	ldrb r0,[r0]
 	cmp r0,#0

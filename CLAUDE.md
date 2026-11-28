@@ -64,16 +64,17 @@ it injected 0 games.
 ## Regression procedure (do this for ANY change)
 **Run `python3 tools/regress/regress.py` before every push** (s.98,
 tools/regress/README.md). It builds the old core (origin/main) and the new one
-(your working tree) on build_pvt.sh AND the devkitARM image, plays all 28 test
+(your working tree) on build_pvt.sh AND the devkitARM image, plays all 31 test
 carts on both and writes `regress_out/<time>/report.md`: PASS/WARN/FAIL per
 cart and toolchain, exit 1 on any FAIL. ~10 min with cached cores;
 `--quick` (8 carts, build_pvt, no reference) for iteration, `--carts A,B`,
 `--old <ref>`. A FAIL blocks the push; every WARN gets a sentence in the guide
 section of the change. Paste the report's table into the PR.
 - **ROMs**: never in git (CI fails on one). The user keeps them as ONE file,
-  `pocketvt_testroms.zip` (27 carts when last uploaded; Battle Field, s.101,
-  and the two Math Genius ROMs, s.102, came as single uploads and should go
-  into it): ask for that single upload; the runner finds the
+  `pocketvt_testroms.zip` (30 carts when last uploaded, s.103; the zip sent
+  back in s.103 adds Tent, 31; a cart that arrives as a single upload goes
+  into it, and the updated zip goes back to the user): ask for that single
+  upload; the runner finds the
   carts by md5 in testroms/, ~/.claude/uploads or `--bundle` and stages them.
   tools/regress/carts.json is the manifest (md5s, benign RAM bytes, drift).
 - What it checks: state (NES RAM + picture at 15 NES frames, input keyed to NES
@@ -130,8 +131,22 @@ section of the change. Paste the report's table into the PR.
   two correct cores: confirm with -DVT_NO_SPEEDHACK builds (s.97e). Always build them into a SEPARATE build dir and
   verify the shipping tree is clean afterwards.
 
-## Current state (after s.102)
-See MAINTAINERS_GUIDE.md s.102 (Math Genius, a 256K and a 512K VT369 cart
+## Current state (after s.103)
+See MAINTAINERS_GUIDE.md s.103 (Tent, VT369 256.13, reported as "no button
+starts the game" and slow: it waits for vblank in LDA $2000 / BPL with NMI
+off, and a OneBus PPU reads $2000 as $2002 (Furbtendulator
+PPU_OneBus::IntRead; $3000 too on non-VT369, $2008+ stays open bus):
+vt_ppu_r2000 in PPU_read_tbl[0] from mapVTinit, empty_PPU_R back on every cart
+load, and on VT369 vt369_ppu_R_reg sends $2000 to vt369_stat_R. vt369_stat_R
+also ends the slice for LDA/BIT $2000-$3FFF / BPL *-5 taken (boot 13 -> 30
+NES fps). B holds a BNE of any length beside A's (_D0y byte 16, `cmnne
+r0,#255`, 255 = none), looks again while its loop is unused 8+ frames and not
+a find_idle_loop find (slot 3, vt_hb_retarget), and its searches pass a loop
+that starts after the pc to find_poll_loop/find_idle_loop (vt_hb_find): the
+level start 41/29 -> 49/59 fps; Sky Fighter's worst second 26 -> 38. The BPL
+rule gives Math Genius 512K two more NMIs in its boot than main, a frame
+counter 1 behind Furbtendulator's instead of 3: its state FAIL in s.103's
+regression run is that offset), s.102 (Math Genius, a 256K and a 512K VT369 cart
 reported not working: the 256K draws its keypad, rows 22-29, from a second BG
 pattern base that a timer IRQ at line 175 sets ($2020 = $04): the enhanced
 renderer records base changes by line (vt369_base_mark, from vt_band_hook and
@@ -233,7 +248,9 @@ states, sound) and s.77-78 (raster-split slots, speed).
   all through band map mode. s.101: Battle Field (VT369 256.13, enhanced
   8bpp; 99.1-99.99%, 60 fps). s.102: Math Genius 256K (VT369 256.13, two
   BG bases a frame; 100% at every reference frame, 48.7 fps) and 512K
-  (98.9-100%, 57.7 fps).
+  (98.9-100%, 57.7 fps). s.103: Tent (VT369 256.13; A starts a level, as on
+  Furbtendulator; title 100%, play 99.9%; 60 fps but ~1 s at 49 when a level
+  starts).
 - CPU x3 ($411C bit 7, every VT369 test cart sets it): vt_cpu_x3_set
   rewrites every `cyc`-recorded cost immediate in RAM (section vt_cycpatch,
   6502mac.h) between 3 and 1 dots a cycle. New cycle charges in RAM code
@@ -363,6 +380,16 @@ states, sound) and s.77-78 (raster-split slots, speed).
   end of the timeslice, second chance included; it sees only branches of the
   handler's patched length. PocketNES's timeslices run from one timed event
   to the next, not a line, so a hack skips most of a frame in one go.
+  s.103: _D0y checks a second length, B's own (byte 16; set by vt_hb_apply,
+  255 = none, reset by vt_hb_forget and cpuhack_reset), so any two BNEs
+  share; B never writes byte 12. B re-searches (every 4th frame, into
+  speedhacks[3]) while its loop has been unused 8+ frames and is not
+  vt_hb_costly; a loop B inherits from A starts at 8. B's searches go
+  through vt_hb_find (find_first_instruction can return an inner loop ahead
+  of the pc); A's search is unchanged. vblank_handler_0 stores the 6502's
+  registers in vt_isim_regs for B's simulations and runs vt_hack_b_vblank on
+  the EWRAM stack; quickhackfinder is always_inline (a frame of its own on
+  A's search, the deepest user-stack chain, cost Funny Coins 40 bytes).
 - UM6578 (s.94): mapUMinit patches two literal words in ppu.s
   (vt_frame_end_call, vt_vbl_fixup_call) to um_frame_end / um_vblank_stacked;
   cart.s restores them on every cart load, so VT carts run unchanged code.
@@ -432,12 +459,14 @@ states, sound) and s.77-78 (raster-split slots, speed).
   measures it (mode 0x12).
 - The IWRAM user stack is ~150 bytes above .bss; ALL new C globals go in
   EWRAM_BSS (`__bss_end__` must stay <= 0x03007B84, which the linker now
-  asserts; 0x03007B28 on build_pvt and 0x03007B18 on devkitARM after s.100;
+  asserts; 0x03007B38 on build_pvt and 0x03007B28 on devkitARM after s.103;
   the user stack's lowest point measured 0x03007B90 on Funny Coins in the
   sound HLE (vt_adpcm_mix_gba, s.100; 0x03007B9C on main with the same input,
-  0x03007BA4 in s.98), 0x03007BAC on Hex City X
-  from power-on and 0x03007C24 through a menu Restart). Heavy VT C runs on
-  the 3K EWRAM stack. Measure with tools/probes/spmin from power-on.
+  0x03007BA4 in s.98; 0x03007B8C over 160M steps in s.102; 0x03007BB0 over
+  90M in s.103, under A's find_idle_loop with the vblank IRQ on top), 0x03007BAC
+  on Hex City X from power-on and 0x03007C24 through a menu Restart). Heavy VT
+  C runs on the 3K EWRAM stack. Measure with tools/probes/spmin from power-on;
+  CHAIN=1 prints the return addresses under the lowest point (s.103).
 
 ## Open work, in priority order
 0. s.99 fixed the four carts reported faulty (band map mode, the VT timer,
@@ -467,7 +496,12 @@ states, sound) and s.77-78 (raster-split slots, speed).
    at its first $4107 write, where Furbtendulator maps 1/6/7 (s.98b): real
    dumps carry no CHR-ROM, Soccer 2009's 256K one works; check before a cart
    with a small CHR-ROM turns up.
-1. VT369 leftovers (s.82): 8bpp 16-row sprites through $201D bit 2 are done
+1. s.103 leftovers: Tent's player sprite sits one GBA row above
+   Furbtendulator's (37 px, 99.9%; not traced); its level start still runs
+   ~1 s at 49 fps while A's 8 unused frames pass before the first search.
+   vt369_stat_R's poll-loop rules cover VT369 only; other VT chips wait for
+   the finder.
+   VT369 leftovers (s.82): 8bpp 16-row sprites through $201D bit 2 are done
    but untested, hi-res mode ($201C bit 2), CPU x3 in ROM handlers (s.88d).
    s.101: enhanced sprites with $201E bit 0 clear in NES 8x16 mode (the
    table by each tile's bit 0) are done but untested; the outer-bank term
@@ -545,7 +579,7 @@ LOCAL ONLY, gitignored, never commit (the user supplies them as test.zip):
   Star Ally, Lonely Island, LLM VT09, Jewel Master VT03, Funny Coins, Soccer
   2009, Star Ally UM6578 (UM6578 docs in reference/um6578/); s.99: Football
   Training VT03 and VT369, Let's Count, Speed Type; s.101: Battle Field;
-  s.102: Math Genius 256K and 512K.
+  s.102: Math Genius 256K and 512K; s.103: Tent.
 
 In git:
 - DATASHEET_DIGEST*.md: VT02/VT03 datasheet notes. Bit numbering there is

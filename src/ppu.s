@@ -4295,10 +4295,29 @@ vt_band_hook:
 
 
 @----------------------------------------------------------------------------
+	.global empty_PPU_R
 empty_PPU_R:
 @----------------------------------------------------------------------------
 	mov r0,#0
 	mov pc,lr
+
+#if VT_MODE
+@ s.103: a OneBus PPU reads $2000 as $2002, flag clears included
+@ (Furbtendulator PPU_OneBus::IntRead, case 0: "Wanted by Mole Whack"; its
+@ Addr is the address's low 12 bits, so $3000 too, but $2008, $2010, ...
+@ stay open bus).  Tent waits for vblank in LDA $2000 / BPL with NMI off.
+@ mapVTinit puts this in PPU_read_tbl[0]; cart.s puts empty_PPU_R back on
+@ every cart load.  addy is kept (read-modify-write).
+.pushsection .text, "ax", %progbits
+	.global vt_ppu_r2000
+vt_ppu_r2000:
+	movs r0,addy,lsl#20
+	ldreq r0,=PPU_read_tbl
+	ldreq pc,[r0,#8]		@ the current $2002 handler returns to lr
+	mov r0,#0
+	mov pc,lr
+.popsection
+#endif
 
 .pushsection .text, "ax", %progbits
 ctrl0_trigger_nmi:
