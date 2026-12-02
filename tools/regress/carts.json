@@ -302,6 +302,18 @@
    "ram": 4096
   },
   {
+   "id": "Tent",
+   "file": "Tent.nes",
+   "md5": "30641ea2f61e26f9d9ef41ac394e3fc0",
+   "size": 262160,
+   "mapper": "256.13",
+   "console": "VT369",
+   "sound_hle": true,
+   "state_sound": true,
+   "ram": 4096,
+   "note": "waits for vblank in LDA $2000 / BPL with NMI off, which a OneBus PPU reads as $2002 (s.103); A starts a level, Start does not. Its level-start loop waits on the sound CPU ($484D bit 2), so a -DVT369_SND_OFF build shows a black screen after A: the state session runs with sound on (state_sound)"
+  },
+  {
    "id": "Time_Pilot",
    "file": "Time_Pilot.nes",
    "md5": "9fb2a70014948e3d94030cad13b00c38",
@@ -333,6 +345,33 @@
    "drift_from": 800
   },
   {
+   "id": "Worldwide_Top_Scorer_VT03",
+   "file": "Worldwide_Top_Scorer_VT03.nes",
+   "md5": "b7d09c879daa15fba6c525bc2d4cf274",
+   "size": 524304,
+   "mapper": "419.0",
+   "console": "VT03",
+   "sound_hle": false,
+   "ram": 2048,
+   "note": "4bpp 8x16 sprites (SP16EN, PIX16EN on its text screens) under six CHR bank bands a frame: each sprite takes its patterns from the banks of the band it sits in (s.104)"
+  },
+  {
+   "id": "Worldwide_Top_Scorer_VT369",
+   "file": "Worldwide_Top_Scorer_VT369.nes",
+   "md5": "b40543339aba3842c52723b2bb8aaca2",
+   "size": 524304,
+   "mapper": "256.13",
+   "console": "VT369",
+   "sound_hle": true,
+   "state_sound": true,
+   "ram": 4096,
+   "ram_benign": [
+    "0x000E-0x000F"
+   ],
+   "drift_from": 700,
+   "note": "the VT03 game on a VT369 (non-enhanced picture): 4bpp sprites by bank band as the VT03 cart (s.104). Black screen on -DVT369_SND_OFF builds, so its state session runs with sound on (state_sound); $000E-$000F is a counter that follows the sound HLE's GBA timing: main differs from itself across toolchains there at 39 of 45 dumped frames (s.104d), every other RAM byte but dead stack is equal. From NES 700 (play) its state follows the sound HLE's GBA time: stack bytes $01F3-$01FC (interrupt return addresses) and $0049 differ between main's own two toolchains from NES 801, and on devkitARM the s.104 core's sprite positions drift from main's at NES 899 (drift_from)"
+  },
+  {
    "id": "Zuma",
    "file": "Zuma.nes",
    "md5": "3d04ff70004319aad209bb0e4f997c7a",
@@ -341,18 +380,6 @@
    "console": "VT369",
    "sound_hle": true,
    "ram": 4096
-  },
-  {
-   "id": "Tent",
-   "file": "Tent.nes",
-   "md5": "30641ea2f61e26f9d9ef41ac394e3fc0",
-   "size": 262160,
-   "mapper": "256.13",
-   "console": "VT369",
-   "sound_hle": true,
-   "state_sound": true,
-   "ram": 4096,
-   "note": "waits for vblank in LDA $2000 / BPL with NMI off, which a OneBus PPU reads as $2002 (s.103); A starts a level, Start does not. Its level-start loop waits on the sound CPU ($484D bit 2), so a -DVT369_SND_OFF build shows a black screen after A: the state session runs with sound on (state_sound)"
   }
  ],
  "controls": [

@@ -64,7 +64,7 @@ it injected 0 games.
 ## Regression procedure (do this for ANY change)
 **Run `python3 tools/regress/regress.py` before every push** (s.98,
 tools/regress/README.md). It builds the old core (origin/main) and the new one
-(your working tree) on build_pvt.sh AND the devkitARM image, plays all 31 test
+(your working tree) on build_pvt.sh AND the devkitARM image, plays all 33 test
 carts on both and writes `regress_out/<time>/report.md`: PASS/WARN/FAIL per
 cart and toolchain, exit 1 on any FAIL. ~10 min with cached cores;
 `--quick` (8 carts, build_pvt, no reference) for iteration, `--carts A,B`,
@@ -72,7 +72,7 @@ cart and toolchain, exit 1 on any FAIL. ~10 min with cached cores;
 section of the change. Paste the report's table into the PR.
 - **ROMs**: never in git (CI fails on one). The user keeps them as ONE file,
   `pocketvt_testroms.zip` (30 carts when last uploaded, s.103; the zip sent
-  back in s.103 adds Tent, 31; a cart that arrives as a single upload goes
+  back in s.103 adds Tent, 31, and s.104's both World Wide Top Scorers, 33; a cart that arrives as a single upload goes
   into it, and the updated zip goes back to the user): ask for that single
   upload; the runner finds the
   carts by md5 in testroms/, ~/.claude/uploads or `--bundle` and stages them.
@@ -131,8 +131,23 @@ section of the change. Paste the report's table into the PR.
   two correct cores: confirm with -DVT_NO_SPEEDHACK builds (s.97e). Always build them into a SEPARATE build dir and
   verify the shipping tree is clean afterwards.
 
-## Current state (after s.103)
-See MAINTAINERS_GUIDE.md s.103 (Tent, VT369 256.13, reported as "no button
+## Current state (after s.104)
+See MAINTAINERS_GUIDE.md s.104 (World Wide Top Scorer, VT03 419.0 and VT369
+256.13, reported with a garbled goalkeeper and texts: 4bpp sprites took the
+bottom CHR bank band's banks. vt_bands_frame_end snapshots the frame's bands
+(vt_sb_*, published with the PIX16EN lines); a sprite whose band reads a page
+from another bank than the primary's gets a virtual page 8-23
+(spr_cache_map 128-255), and update_sprites XORs vt_spr_vpage[row*8+page]
+into the bankbuffer byte on the redirect path (0 = unchanged). PIX16EN
+sprites use plain16's 4KB pair slots (eight with bands, vt_spr_wide); plain
+SP16EN sprites ($2010 = $86) go through vt_spr_plain4 (2KB slots by page and
+bank, vt_chr4_assemble_page_vram) only when some band differs; its build is
+kept while the bands, primary banks, $2000 and the sprites' (row, page) set
+stay the same (vt_p4c, vt_p4dm; any other sprite path or a state load clears
+it), and vt_render_run stays on under it (vt_spr_p4_live: its slots are the
+low 16KB of OBJ VRAM). Band tables are kept while the bands are unchanged
+(vt_sb_seq/vt_sb_derive). Top Scorer VT03 56.9-57.0 fps, ~0.3 under main
+(the OAM scan in keeper play); s.104e: band map mode shows a map row split by a bank switch with each band's tiles, through two spare rows a frame), s.103 (Tent, VT369 256.13, reported as "no button
 starts the game" and slow: it waits for vblank in LDA $2000 / BPL with NMI
 off, and a OneBus PPU reads $2000 as $2002 (Furbtendulator
 PPU_OneBus::IntRead; $3000 too on non-VT369, $2008+ stays open bus):
@@ -250,7 +265,9 @@ states, sound) and s.77-78 (raster-split slots, speed).
   BG bases a frame; 100% at every reference frame, 48.7 fps) and 512K
   (98.9-100%, 57.7 fps). s.103: Tent (VT369 256.13; A starts a level, as on
   Furbtendulator; title 100%, play 99.9%; 60 fps but ~1 s at 49 when a level
-  starts).
+  starts). s.104: World Wide Top Scorer VT03 (419.0; gameplay 97.4-99.0%,
+  was 95.3-96.2) and VT369 (256.13, non-enhanced; 96.3-98.0%, was
+  93.8-96.8; its sound-off build shows a black screen, state_sound).
 - CPU x3 ($411C bit 7, every VT369 test cart sets it): vt_cpu_x3_set
   rewrites every `cyc`-recorded cost immediate in RAM (section vt_cycpatch,
   6502mac.h) between 3 and 1 dots a cycle. New cycle charges in RAM code
@@ -295,6 +312,10 @@ states, sound) and s.77-78 (raster-split slots, speed).
   row on screen (blocks 12/13) owns one, decoded with its band's banks (a vote
   over the frame's scrollbuff/bg0cntbuff lines); per-cell redecode from a
   row snapshot; back to the slots after 60 calm frames (VT_BM_CALM).
+  s.104e: a run of lines whose band lost its map row's vote shows a spare
+  row (30/31 of the block, decoded from the same names with its banks) by
+  its BG0VOFS; the retargeted scrollbuff lines (vt_bm_rt_*) are put back
+  before vt_bm_frame scans that buffer again and on vt_bm_leave.
   vt_bm_live is the byte after vt_bkexten_live (vt_bg_owner[2]); ppu.s's two
   map writers read both with one ldrh. `-DVT_BM_LOG` logs the decisions.
   A video DMA into the nametables goes straight to NT RAM while it is live
@@ -441,7 +462,7 @@ states, sound) and s.77-78 (raster-split slots, speed).
   four probe words say, and vt_16c_palette_fixup_body repeats it at the end
   of a top-level vblank. VT carts never take render_a_kilobyte. s.100:
   render_recent_tiles asks vt_render_run first; with SP16EN (not BKEXTEN,
-  VT369 enhanced, SPEVA, SRAM menus, or a half lent to split slot 2) it
+  VT369 enhanced, SPEVA other than vt_spr_plain4's (s.104), SRAM menus, or a half lent to split slot 2) it
   copies the run's tiles from vt_chr4_buf to BG and to OBJ slot 8+t/64 (the
   page the overlay keeps there, else page t/64), and the 2bpp render is
   skipped (r4 += 16 per tile). Anything that makes vt_chr4_buf disagree with the 2bpp window
@@ -459,11 +480,12 @@ states, sound) and s.77-78 (raster-split slots, speed).
   measures it (mode 0x12).
 - The IWRAM user stack is ~150 bytes above .bss; ALL new C globals go in
   EWRAM_BSS (`__bss_end__` must stay <= 0x03007B84, which the linker now
-  asserts; 0x03007B38 on build_pvt and 0x03007B28 on devkitARM after s.103;
+  asserts; 0x03007B48 on both toolchains after s.104;
   the user stack's lowest point measured 0x03007B90 on Funny Coins in the
   sound HLE (vt_adpcm_mix_gba, s.100; 0x03007B9C on main with the same input,
   0x03007BA4 in s.98; 0x03007B8C over 160M steps in s.102; 0x03007BB0 over
-  90M in s.103, under A's find_idle_loop with the vblank IRQ on top), 0x03007BAC
+  90M in s.103, under A's find_idle_loop with the vblank IRQ on top;
+  0x03007BB4 on Top Scorer VT03 over 90M in s.104), 0x03007BAC
   on Hex City X from power-on and 0x03007C24 through a menu Restart). Heavy VT
   C runs on the 3K EWRAM stack. Measure with tools/probes/spmin from power-on;
   CHAIN=1 prints the return addresses under the lowest point (s.103).
@@ -496,7 +518,14 @@ states, sound) and s.77-78 (raster-split slots, speed).
    at its first $4107 write, where Furbtendulator maps 1/6/7 (s.98b): real
    dumps carry no CHR-ROM, Soccer 2009's 256K one works; check before a cart
    with a small CHR-ROM turns up.
-1. s.103 leftovers: Tent's player sprite sits one GBA row above
+1. s.104 leftovers: World Wide Top Scorer VT369's NO GOAL text (PIX16
+   sprites) sits about a pixel off Furbtendulator's (main too; not traced).
+   Band map mode has two spare rows a frame for straddling map rows (104e).
+   Virtual pages: 16 a frame; vt_spr_plain4 builds two pages a
+   vblank and its 8x8 case ($2000 bit 3 table) is untested; mixed PIX16
+   frames (Let's Count) take bands with four 4KB slots; SPEXTEN sprites
+   keep the bottom band's banks.
+   s.103 leftovers: Tent's player sprite sits one GBA row above
    Furbtendulator's (37 px, 99.9%; not traced); its level start still runs
    ~1 s at 49 fps while A's 8 unused frames pass before the first search.
    vt369_stat_R's poll-loop rules cover VT369 only; other VT chips wait for
@@ -579,7 +608,8 @@ LOCAL ONLY, gitignored, never commit (the user supplies them as test.zip):
   Star Ally, Lonely Island, LLM VT09, Jewel Master VT03, Funny Coins, Soccer
   2009, Star Ally UM6578 (UM6578 docs in reference/um6578/); s.99: Football
   Training VT03 and VT369, Let's Count, Speed Type; s.101: Battle Field;
-  s.102: Math Genius 256K and 512K; s.103: Tent.
+  s.102: Math Genius 256K and 512K; s.103: Tent; s.104: World Wide Top
+  Scorer VT03 and VT369.
 
 In git:
 - DATASHEET_DIGEST*.md: VT02/VT03 datasheet notes. Bit numbering there is

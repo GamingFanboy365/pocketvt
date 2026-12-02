@@ -1437,6 +1437,10 @@ void vt_chr4_rebuild_if_dirty(void)
  * before; bit 31 set (after that render) marks its BG pages for the vblank
  * copy (s.97). */
 __attribute__((target("arm"), noinline))
+/* s.104: sprites are redirected by vt_spr_plain4, whose slots are the low
+ * 16KB of OBJ VRAM: vt_render_run's 4bpp copies (BG, and OBJ 0x06014000+)
+ * stay on, where any other redirect turns them off */
+EWRAM_BSS u8 vt_spr_p4_live;
 int vt_render_run(u32 run)
 {
     u32 t = run & 0xFFFFu;
@@ -1446,7 +1450,7 @@ int vt_render_run(u32 run)
         return 0;
     }
     if (!vt_active || ewram_owner_is_sram || vt_bkexten_live || vt369_enh) return 0;
-    if (!(vt_reg_2010 & 0x04) || vt_spr16_active) return 0;   /* 2bpp sprites; SPEVA: as before */
+    if (!(vt_reg_2010 & 0x04) || (vt_spr16_active && !vt_spr_p4_live)) return 0;   /* 2bpp sprites; SPEVA: as before */
     if ((t >> 8) == (u32)vt_blk_lent - 1u) return 0;     /* half lent to split slot 2 (s.79) */
     while (t < end) {
         const u32 p = t >> 6;
@@ -1620,6 +1624,81 @@ EWRAM_BSS u8  vt_px_line[VT_PX_MAX], vt_px_on[VT_PX_MAX];
 EWRAM_BSS u32 vt_px_mask[2][8];
 EWRAM_BSS u8  vt_px_kind[2];
 EWRAM_BSS volatile u8 vt_px_pub;
+
+/* s.104: the frame's CHR bank bands (vt_band, below), published with the
+ * PIX16EN lines for the vblank's vt_spr_eva_update, and the page each 8-line
+ * row's sprites look up (update_sprites, ppu.s, on the redirect path XORs
+ * vt_spr_vpage into the bankbuffer's byte: 0 keeps it, else it becomes a
+ * virtual page 8-23 whose spr_cache_map entries 128-255 hold slots built
+ * with that row's band banks).  World Wide Top
+ * Scorer switches $2016/$2017 at lines 47, 79, 125 and 191, and its 8x16
+ * PIX16 goalkeeper and texts drew with the bottom band's patterns. */
+#define VT_SB_MAX 32
+/* a band as vt_band's VtBand: line, $2012-$2017, pad (two words) */
+EWRAM_BSS u32 vt_sb_w[2][VT_SB_MAX][2];
+EWRAM_BSS u8 vt_sb_n[2];
+#define VT_SB_LINE(s, i) (((const u8 *)vt_sb_w[s][i])[0])
+#define VT_SB_REG(s, i)  (((const u8 *)vt_sb_w[s][i]) + 1)
+EWRAM_BSS u8 vt_spr_vpage[240] __attribute__((aligned(4)));
+EWRAM_BSS u8 vt_spr_vdirty;          /* vt_spr_vpage holds a virtual page */
+/* the bands' derived tables (vt_sb_derive), made for snapshot vt_sbd_seq;
+ * vt_bands_frame_end gives a snapshot a new number only when it differs
+ * from the one before */
+EWRAM_BSS u32 vt_sb_seq[2], vt_sb_ctr, vt_sbd_seq;
+EWRAM_BSS u8 vt_sbd_rowband[30], vt_sbd_brow[VT_SB_MAX + 1], vt_sbd_bpg[VT_SB_MAX][8];
+EWRAM_BSS u8 vt_spr_fmt;     /* the slots' format + 1 (0 unknown): any change empties them */
+EWRAM_BSS u8 vt_spr_wide;    /* plain16 used eight 4KB slots last call */
+
+/* the 1K bank sprite page p (0-7: $0000-$1FFF in 1K) reads in register set R
+ * ($2012-$2017), as vt_chr_sync_flush's page_bank[] */
+static inline __attribute__((always_inline)) u32 vt_reg_page_bank(const u8 *R, u32 p)
+{
+    if (p < 4) return (R[4 + (p >> 1)] & 0xFEu) | (p & 1u);
+    return R[p - 4];
+}
+
+/* each 8-line row's band (by line 8r + 1, the first line a sprite at OAM
+ * Y = 8r covers), each band's rows [brow[b], brow[b + 1]) and its eight page
+ * banks, for snapshot `pub` (kept while the bands stay the same) */
+static void vt_sb_derive(u32 pub)
+{
+    if (vt_sbd_seq == vt_sb_seq[pub]) return;
+    const int nb = vt_sb_n[pub];
+    int b = 0;
+    vt_sbd_brow[0] = 0;
+    for (u32 r = 0; r < 30; r++) {
+        const u32 line = r * 8u + 1u;
+        while (b + 1 < nb && VT_SB_LINE(pub, b + 1) <= line) vt_sbd_brow[++b] = (u8)r;
+        vt_sbd_rowband[r] = (u8)b;
+    }
+    while (b + 1 < nb) vt_sbd_brow[++b] = 30;
+    vt_sbd_brow[nb] = 30;
+    for (int i = 0; i < nb; i++)
+        for (u32 q = 0; q < 8; q++) vt_sbd_bpg[i][q] = (u8)vt_reg_page_bank(VT_SB_REG(pub, i), q);
+    vt_sbd_seq = vt_sb_seq[pub];
+}
+
+/* the rows whose band reads page `page` from bank bb take virtual page k */
+static inline __attribute__((always_inline))
+void vt_sb_fill(int nb, u32 page, u32 bb, u32 k)
+{
+    /* update_sprites XORs the entry into the bankbuffer's byte: 0 = as is */
+    const u8 *bbuf = (const u8 *)_dmabankbuffer;
+    for (int b = 0; b < nb; b++)
+        if (vt_sbd_bpg[b][page] == bb)
+            for (u32 r = vt_sbd_brow[b]; r < vt_sbd_brow[b + 1]; r++) {
+                const u32 i = r * 8u + page;
+                vt_spr_vpage[i] = (u8)(k ^ (bbuf ? bbuf[i] : page));
+            }
+    vt_spr_vdirty = 1;
+}
+
+/* spr_cache_map[64 + v*8 + 0..7] = n (8-aligned: equates.h) */
+static inline __attribute__((always_inline)) void vt_spr_publish8(u32 v, u32 n)
+{
+    u32 *m = (u32 *)&spr_cache_map[64u + (v << 3)];
+    m[0] = m[1] = n * 0x01010101u;
+}
 
 void vt_2010_mark(u32 line)
 {
@@ -2385,7 +2464,168 @@ static int vt_bk_whole_step(void)
     return 0;
 }
 
-__attribute__((target("arm"), noinline))
+static u16 vt_chr4_assemble_page_vram(volatile u32 *dst, u32 bank);
+
+/* s.104: 16-colour sprites without PIX16EN or extension addressing ($2010 =
+ * $86) go the stock way: OBJ slots 8-15 copied from vt_chr4_buf, the
+ * primary (last) band's banks for the whole picture.  When the frame has
+ * bank bands and a visible sprite's own band has other banks for its page,
+ * every sprite is redirected instead: 2KB slots in OBJ VRAM 0x06010000 (as
+ * the extension slots), keyed by page and 1K bank, decoded as the split BG
+ * slots are, and the rows' virtual pages as in plain16 (vt_spr_vpage).  World
+ * Wide Top Scorer's goalkeeper is 8x16 16-colour sprites at lines 48-111,
+ * where $2012-$2015 are $38-$3B against the last band's $28-$2B.  Returns 0
+ * (stock path) when no sprite needs it. */
+__attribute__((noinline))
+/* what vt_spr_plain4's last build was made from: the slots, vt_spr_vpage and
+ * spr_cache_map 64-255 depend on nothing else, so a frame whose sprites use
+ * the same (row, page) pairs under the same bands reuses them (World Wide Top
+ * Scorer's goalkeeper: ~15K cycles a NES frame).  valid only right after a
+ * complete build; any other sprite path clears it (vt_spr_eva_update). */
+EWRAM_BSS struct {
+    u32 used[8];                 /* each 8-line row's page mask, 30 bytes */
+    u32 pb[8];                   /* vt_chr4_page_bank */
+    u32 seq;                     /* vt_sb_seq of the bands */
+    u16 key[VT_EVA_SLOTS], bank[VT_EVA_SLOTS];
+    u8 ctrl, valid;
+} vt_p4c __attribute__((aligned(4)));
+/* each band's pages that differ from the primary's, for bands vt_p4dm_seq
+ * and the primary banks vt_p4dm_pb */
+EWRAM_BSS u32 vt_p4dm_seq, vt_p4dm_pb[8];
+EWRAM_BSS u8 vt_p4dm[VT_SB_MAX], vt_p4dm_any, vt_p4dm_ok;
+
+static int vt_p4c_same(const u32 *used, u32 seq, u32 ctrl)
+{
+    /* the primary banks were checked by the vt_p4dm match just before */
+    if (!vt_p4c.valid || vt_spr_fmt != 5u || vt_p4c.seq != seq || vt_p4c.ctrl != ctrl) return 0;
+    for (int i = 0; i < 8; i++)
+        if (vt_p4c.used[i] != used[i] || vt_p4c.pb[i] != vt_p4dm_pb[i]) return 0;
+    for (int s = 0; s < VT_EVA_SLOTS; s++)
+        if (vt_p4c.key[s] != vt_eva_key[s] || vt_p4c.bank[s] != vt_eva_bank[s]) return 0;
+    return 1;
+}
+
+static int vt_spr_plain4(const u8 *oam, u32 pub)
+{
+    const int nb = vt_sb_n[pub];
+    if (nb < 2 || vt_bkexten_live) return 0;
+    vt_sb_derive(pub);
+    const u8 *rowband = vt_sbd_rowband;
+    u8 (*bpg)[8] = vt_sbd_bpg;
+    const u32 ctrl = _ppuctrl0frame & 0x28u;
+    const int tall = (ctrl & 0x20) != 0;
+    const u32 tbl8 = (ctrl & 0x08) ? 4u : 0u;
+    /* the pages each band reads from another bank than the primary's: most
+     * frames of a cart with bands differ only where no sprite is.  Kept
+     * while the bands and the primary banks stay the same. */
+    const u32 seq = vt_sb_seq[pub];
+    {
+        int same = vt_p4dm_ok && vt_p4dm_seq == seq;
+        for (int q = 0; q < 8; q++)
+            if (vt_p4dm_pb[q] != vt_chr4_page_bank[q]) { same = 0; vt_p4dm_pb[q] = vt_chr4_page_bank[q]; }
+        if (!same) {
+            u32 any = 0;
+            for (int b = 0; b < nb; b++) {
+                u32 m = 0;
+                for (u32 q = 0; q < 8; q++)
+                    if (bpg[b][q] != vt_p4dm_pb[q]) m |= 1u << q;
+                vt_p4dm[b] = (u8)m;
+                any |= m;
+            }
+            vt_p4dm_any = (u8)any;
+            vt_p4dm_seq = seq;
+            vt_p4dm_ok = 1;
+        }
+    }
+    const u8 *dm = vt_p4dm;
+    if (!(vt_p4dm_any & (tall ? 0xFFu : 0xFu << tbl8))) return 0;
+    /* the pages each row's sprites use (by OAM Y, as update_sprites) */
+    u32 usedw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    u8 *used = (u8 *)usedw;
+    if (!((u32)oam & 3u)) {          /* a word per sprite: Y, tile, attributes, X */
+        const u32 *o = (const u32 *)oam;
+        for (int i = 0; i < 64; i++) {
+            const u32 w = o[i];
+            const u32 y = w & 0xFFu;
+            if (y >= 0xEF) continue;
+            const u32 tile = (w >> 8) & 0xFFu;
+            used[y >> 3] |= (u8)(1u << ((tall ? (tile & 1u) << 2 : tbl8) | ((tile >> 6) & 3u)));
+        }
+    } else {
+        for (int i = 0; i < 256; i += 4) {
+            const u8 y = oam[i];
+            if (y >= 0xEF) continue;
+            const u8 tile = oam[i + 1];
+            used[y >> 3] |= (u8)(1u << ((tall ? (u32)(tile & 1) << 2 : tbl8) | ((tile >> 6) & 3u)));
+        }
+    }
+    u32 need = 0;
+    for (u32 r = 0; r < 30; r++) need |= used[r] & dm[rowband[r]];
+    if (!need) return 0;
+    if (!vt_p4c_same(usedw, seq, ctrl)) {
+        vt_p4c.valid = 0;
+        if (vt_spr_fmt != 5u) {
+            for (int s = 0; s < VT_EVA_SLOTS; s++) vt_eva_key[s] = 0;
+            vt_spr_fmt = 5u;
+        }
+        if (vt_spr_vdirty) { memset32(vt_spr_vpage, 0, 240); vt_spr_vdirty = 0; }
+        u8 vp_page[24];
+        u16 vp_bank[24];
+        u32 vp_n = 8, seen = 0;
+        int assembled = 0, complete = 1;
+        for (u32 r = 0; r < 30; r++) {
+            for (u32 m = used[r], page = 0; m; m >>= 1, page++) {
+                if (!(m & 1u)) continue;
+                const u16 bb = bpg[rowband[r]][page];
+                u32 v = page;
+                if (bb != (u16)vt_chr4_page_bank[page]) {
+                    u32 k = 8;
+                    while (k < vp_n && !(vp_page[k] == page && vp_bank[k] == bb)) k++;
+                    if (k == vp_n) {
+                        if (vp_n == 24) { complete = 0; continue; }    /* out of virtual pages */
+                        vp_page[k] = (u8)page; vp_bank[k] = bb; vp_n++;
+                        vt_sb_fill(nb, page, bb, k);
+                    }
+                    v = k;
+                }
+                if (seen & (1u << v)) continue;
+                seen |= 1u << v;
+                const u16 key = (u16)((page << 3) + 1u);
+                int slot = -1, victim = 0;
+                for (int s = 0; s < VT_EVA_SLOTS; s++) {
+                    if (vt_eva_key[s] == key && vt_eva_bank[s] == bb) { slot = s; break; }
+                    if (vt_eva_age[s] < vt_eva_age[victim]) victim = s;
+                }
+                if (slot < 0) {
+                    /* two new pages a vblank spread the work; PRG page 0
+                     * may still be in these slots (s.79) */
+                    if (assembled >= 2 || !vt_prg_evict_obj()) { complete = 0; continue; }
+                    slot = victim;
+                    vt_chr4_assemble_page_vram((volatile u32 *)(0x06010000u + (u32)slot * 2048u), bb);
+                    vt_eva_key[slot] = key;
+                    vt_eva_bank[slot] = bb;
+                    assembled++;
+                }
+                vt_eva_age[slot] = ++vt_eva_clock;
+                vt_spr_publish8(v, (u32)slot);
+            }
+        }
+        if (complete) {
+            for (int i = 0; i < 8; i++) { vt_p4c.used[i] = usedw[i]; vt_p4c.pb[i] = vt_p4dm_pb[i]; }
+            for (int s = 0; s < VT_EVA_SLOTS; s++) { vt_p4c.key[s] = vt_eva_key[s]; vt_p4c.bank[s] = vt_eva_bank[s]; }
+            vt_p4c.seq = seq;
+            vt_p4c.ctrl = (u8)ctrl;
+            vt_p4c.valid = 1;
+        }
+    }
+    vt_spr16_active = 1;
+    vt_pix16_active = 0;
+    vt_spr_p4_live = 1;
+    vt_spr_mode_fill(1u);
+    return 1;
+}
+
+__attribute__((noinline))
 static void vt_spr_eva_update(void)
 {
     // Sprites on address extension (SPEXTEN, bit 3), or PIX16EN sprites
@@ -2426,6 +2666,15 @@ static void vt_spr_eva_update(void)
     if (!spext) r2010 = (u8)((r2010 & ~1u) | (pkind ? 1u : 0u));
     const int mixed = !spext && pkind == 2;
     const int plain16 = !spext && (r2010 & 0x05) == 0x05;
+    if (vt_active && !spext && !plain16 && (r2010 & 0x04) && pkind == 0 && !vt369_enh &&
+        _dmanesoambuff && vt_spr_plain4((const u8 *)_dmanesoambuff, pub))
+        return;                              /* s.104 */
+    vt_p4c.valid = 0;                        /* s.104: the paths below change the slots */
+    vt_spr_p4_live = 0;
+    if (vt_spr_vdirty) {   /* s.104: the rows' own pages unless a band says otherwise (below) */
+        memset32(vt_spr_vpage, 0, 240);
+        vt_spr_vdirty = 0;
+    }
     if (!vt_active || (!spext && !plain16)) {
         vt_spr16_active = 0;
         vt_pix16_active = 0;
@@ -2445,16 +2694,35 @@ static void vt_spr_eva_update(void)
         // Slot contents differ per format (2bpp / 4bpp / pix16 pair-format),
         // so invalidate every slot on ANY format flip, not just a pix16 flip.
         u8 fmt = (u8)(plain16 ? 3 : pix16 ? 2 : (sp16 ? 1 : 0));
-        static u8 last_fmt = 0xFF;
-        if (fmt != last_fmt) {
+        if (fmt + 1u != vt_spr_fmt) {   /* s.104: EWRAM, shared with vt_spr_plain4 */
             for (int s = 0; s < VT_EVA_SLOTS; s++) vt_eva_key[s] = 0;
-            last_fmt = fmt;
+            vt_spr_fmt = (u8)(fmt + 1u);
         }
     }
 
     int assembled = 0;                       // at most one new page per vblank
-    u32 seen[2] = {0, 0};                    // (page<<3|eva) keys handled this call
-    const int nslots = (plain16 || pix16) ? 4 : VT_EVA_SLOTS;   /* 4KB or 2KB slots */
+    u32 seen[3] = {0, 0, 0};                 // (page<<3|eva) keys, s.104 64 + virtual page
+    int nslots = (plain16 || pix16) ? 4 : VT_EVA_SLOTS;   /* 4KB or 2KB slots */
+    /* s.104: a raster-split frame's bands for plain16 sprites: each 8-line
+     * row's band (by its line 8r + 1, the first a sprite at OAM Y = 8r
+     * covers), and the virtual pages made this call */
+    const int nb = vt_sb_n[pub];
+    const int vb = plain16 && nb > 1;
+    const u8 *rowband = vt_sbd_rowband;
+    u8 (*bpg)[8] = vt_sbd_bpg;
+    u8 vp_page[24];
+    u16 vp_bank[24];
+    u32 vp_n = 8;
+    {   /* s.104: with bands and every sprite redirected, eight 4KB slots
+         * (all of OBJ VRAM: the upper 16KB is vt_obj4_overlay's and the
+         * SP16EN copies', neither of which runs then); slots 4-7 are dropped
+         * whenever that stops, as those write over them */
+        const int w8 = vb && !mixed;
+        if (!w8 && vt_spr_wide) for (int s = 4; s < VT_EVA_SLOTS; s++) vt_eva_key[s] = 0;
+        vt_spr_wide = (u8)w8;
+        if (w8) nslots = 8;
+    }
+    if (vb) vt_sb_derive(pub);
     for (int i = 0; i < 256; i += 4) {
         u8 y = oam[i];
         if (y >= 0xEF) continue;             // hidden
@@ -2474,17 +2742,32 @@ static void vt_spr_eva_update(void)
         // This mirrors update_sprites' own index arithmetic exactly.
         u32 page = (u32)((tile & 1) << 2) | ((tile >> 6) & 3);
         u16 key  = (u16)((page << 3) | eva) + 1u;
+        /* Plain addressing: the slot must also match the page's CURRENT bank
+         * (the extension path keys on page+EVA alone, unchanged). */
+        u16 pbank = plain16 ? (u16)vt_chr4_page_bank[page] : 0;
+        u32 vpg = page;
+        if (vb) {   /* s.104: the bank of the sprite's band, if not the primary's */
+            const u16 bb = bpg[rowband[y >> 3]][page];
+            if (bb != pbank) {
+                u32 k = 8;
+                while (k < vp_n && !(vp_page[k] == page && vp_bank[k] == bb)) k++;
+                if (k == vp_n && vp_n < 24) {
+                    vp_page[k] = (u8)page; vp_bank[k] = bb; vp_n++;
+                    vt_sb_fill(nb, page, bb, k);
+                }
+                if (k < vp_n) { vpg = k; pbank = bb; }
+            }
+        }
         {   /* s.79: each (page, EVA) once per call -- 64 sprites usually
              * share a handful of pages, and the slot search + publish per
-             * sprite was 8.5% of Table Soccer's match frame. */
-            const u32 bit = 1u << ((key - 1u) & 31), w = (key - 1u) >> 5;
+             * sprite was 8.5% of Table Soccer's match frame.  s.104: plain16
+             * by its (virtual) page */
+            const u32 sk = plain16 ? 64u + vpg : key - 1u;
+            const u32 bit = 1u << (sk & 31), w = sk >> 5;
             if (seen[w] & bit) continue;
             seen[w] |= bit;
         }
 
-        /* Plain addressing: the slot must also match the page's CURRENT bank
-         * (the extension path keys on page+EVA alone, unchanged). */
-        const u16 pbank = plain16 ? (u16)vt_chr4_page_bank[page] : 0;
         int slot = -1, victim = 0;
         for (int s = 0; s < nslots; s++) {
             if (vt_eva_key[s] == key && (!plain16 || vt_eva_bank[s] == pbank)) { slot = s; break; }
@@ -2514,7 +2797,7 @@ static void vt_spr_eva_update(void)
         // tile math then lands on tiles slot*128 = the 4KB pair slots, with
         // no change to the asm base arithmetic.
         if (plain16) {   /* ppu.s adds OAM byte2 bits 2-4 regardless: cover all 8 */
-            for (int e = 0; e < 8; e++) spr_cache_map[64u + (page << 3) + e] = (u8)(slot * 2);
+            vt_spr_publish8(vpg, (u32)slot * 2u);
         } else
         spr_cache_map[64u + (page << 3) + eva] = (u8)(pix16 ? slot * 2 : slot);
     }
@@ -2920,7 +3203,7 @@ void vt_ppu_reg_write(u8 page, u8 offset, u8 val)
  * ========================================================================== */
 #define VT_MAXB 32                    /* s.99: Let's Count has 14; 8-line bands could give 30 */
 typedef struct { u8 line; u8 reg[6]; u8 pad; } VtBand;
-EWRAM_BSS VtBand vt_band[VT_MAXB];
+EWRAM_BSS VtBand vt_band[VT_MAXB] __attribute__((aligned(4)));   /* s.104: copied by words */
 EWRAM_BSS u8  vt_nband;
 EWRAM_BSS u8  vt_band_fresh;          /* frame_end ran; next-frame band 0 open */
 EWRAM_BSS u8  vt_split_frame;         /* last completed frame had >1 band */
@@ -3395,6 +3678,19 @@ EWRAM_BSS u8  vt_bm_stamp;
 EWRAM_BSS u8  vt_bm_calm;
 EWRAM_BSS u32 vt_bm_mode;                 /* vt_split_mode_word() the buffers were decoded in */
 EWRAM_BSS u32 vt_bm_stat[4];              /* diagnostic: frames, rows rebuilt, tiles decoded, rows with no buffer */
+/* s.104: a map row whose lines show two bands (a bank switch inside its 8
+ * lines) keeps the majority's decode; the other band's lines are pointed by
+ * their BG0VOFS at a spare map row (30 or 31 of the same screen block, never
+ * a NES nametable row) decoded from the same names with that band's banks.
+ * vt_bm_rowsrc: the nametable row a spare was last built from (+1, 0 none).
+ * The retargeted scrollbuff lines are put back before that buffer is scanned
+ * again (the line-240 fill keeps a buffer whose scroll did not change). */
+#define VT_BM_SPARE0 30u
+#define VT_BM_RT_MAX 64
+EWRAM_BSS u8  vt_bm_rowsrc[VT_BM_ROWS];
+EWRAM_BSS u32 *vt_bm_rt_buf[2];
+EWRAM_BSS u8  vt_bm_rt_n[2], vt_bm_rt_line[2][VT_BM_RT_MAX];
+EWRAM_BSS u32 vt_bm_rt_old[2][VT_BM_RT_MAX], vt_bm_rt_new[2][VT_BM_RT_MAX];
 #ifdef VT_BM_LOG
 EWRAM_BSS u8 vt_bm_log_n, vt_bm_log_line[VT_MAXB];
 EWRAM_BSS u32 vt_bm_log_key[VT_MAXB];
@@ -3404,21 +3700,38 @@ static const u8 *vt_bm_nt(u32 k) { return (const u8 *)vt_bk_consts[1] + k * 0x40
 
 static void vt_bm_clear(void)
 {
-    for (u32 r = 0; r < VT_BM_ROWS; r++) { vt_bm_rowbuf[r] = 0; vt_bm_rowok[r] = 0; }
+    for (u32 r = 0; r < VT_BM_ROWS; r++) { vt_bm_rowbuf[r] = 0; vt_bm_rowok[r] = 0; vt_bm_rowsrc[r] = 0; }
     for (u32 b = 0; b < VT_BM_BUFS; b++) vt_bm_bufrow[b] = 0;
+}
+
+/* s.104: put back the lines a spare row took in scroll buffer sb (both
+ * when sb is NULL), unless the line-240 fill has rewritten them since. */
+static void vt_bm_rt_restore(u32 *sb)
+{
+    for (u32 i = 0; i < 2; i++) {
+        u32 *b = vt_bm_rt_buf[i];
+        if (!b || (sb && b != sb)) continue;
+        for (u32 j = 0; j < vt_bm_rt_n[i]; j++) {
+            const u32 l = vt_bm_rt_line[i][j];
+            if (b[l] == vt_bm_rt_new[i][j]) b[l] = vt_bm_rt_old[i][j];
+        }
+        vt_bm_rt_n[i] = 0;
+        vt_bm_rt_buf[i] = 0;
+    }
 }
 
 /* Map row `row` of screen block 12 + k onto row buffer b: every cell's map
  * entry, and the tiles of the cells in mask decoded from the banks packed in
  * key (one byte per 64-tile page), as vt_chr4/2_assemble_page_vram decode a
- * page. */
+ * page.  Names and attributes come from nametable row srow (s.104: a spare
+ * row's source; row itself otherwise). */
 __attribute__((target("arm"), noinline))
-static void vt_bm_row(u32 k, u32 row, u32 key, u32 b, u32 mask)
+static void vt_bm_row(u32 k, u32 row, u32 srow, u32 key, u32 b, u32 mask)
 {
     const u8 *nt = vt_bm_nt(k);
     volatile u16 *map = (volatile u16 *)vt_bk_consts[3] + k * 0x400u + row * 32u;
-    const u8 *ab = nt + 0x3C0u + (row >> 2) * 8u;
-    const u32 ash = (row & 2u) << 1;
+    const u8 *ab = nt + 0x3C0u + (srow >> 2) * 8u;
+    const u32 ash = (srow & 2u) << 1;
     for (u32 c = 0; c < 32; c++)
         map[c] = (u16)((b * 32u + c) | (((ab[c >> 2] >> (ash | (c & 2u))) & 3u) << 12));
     if (!mask) return;
@@ -3435,7 +3748,7 @@ static void vt_bm_row(u32 k, u32 row, u32 key, u32 b, u32 mask)
     volatile u32 *dst = (volatile u32 *)(0x06008000u + b * 1024u);
     for (u32 c = 0; c < 32; c++, dst += 8) {
         if (!(mask & (1u << c))) continue;
-        const u32 n = nt[row * 32u + c];
+        const u32 n = nt[srow * 32u + c];
         if (bpp4) {
             const u32 s0 = src[n >> 6] + (n & 63u) * 32u;
             for (u32 r = 0; r < 8; r++) {
@@ -3472,6 +3785,7 @@ static void vt_bm_leave(u16 *cur)
         }
     }
     vt_lines_restore(cur, 0, 240);
+    vt_bm_rt_restore(0);           /* s.104 */
     vt_bm_clear();
     vt_bm_live = 0;                /* blocks 2/3 go back to the slots, which are all invalid */
 }
@@ -3479,6 +3793,8 @@ static void vt_bm_leave(u16 *cur)
 /* A new cart or a loaded state: the map is plain again (loadcart). */
 static void vt_bm_reset(void)
 {
+    vt_bm_rt_n[0] = vt_bm_rt_n[1] = 0;      /* s.104: the scroll buffers are refilled */
+    vt_bm_rt_buf[0] = vt_bm_rt_buf[1] = 0;
     vt_bm_clear();
     vt_bm_live = 0;
     vt_bm_calm = 0;
@@ -3544,6 +3860,8 @@ static u32 vt_bm_cmp8(const u32 *a, const u32 *b)
  * blocks 2/3 cannot be had (no PRG twin): the slots carry on. */
 static int vt_bm_frame(u16 *buf, int n, int half)
 {
+    u32 *const sb = (u32 *)_scrollbuff;
+    vt_bm_rt_restore(sb);          /* s.104: this buffer's spare-row lines, as filled */
     if (!vt_prg_evict()) return 0;
     if (!vt_bm_live) {
         vt_split_valid[0] = vt_split_valid[1] = vt_split_valid[2] = 0;
@@ -3577,9 +3895,11 @@ static int vt_bm_frame(u16 *buf, int n, int half)
      * bits; bg0cntbuff the screen base and size (cart.s m0000-m0123).  Lines
      * with the same pair in one band form a run, which crosses a map row
      * every 8 lines. */
-    const u32 *sb = (const u32 *)_scrollbuff;
     u8 rl[VT_BM_ROWS];             /* the rows on screen, in claim order */
     u32 nrl = 0;
+    /* s.104: each run's lines, map row and band, for the spare rows below */
+    struct { u8 l, nx, r, bi; } seg[VT_BM_RT_MAX];
+    u32 nseg = 0;
     /* one: every line has the same BG0CNT (still screens), checked two lines a word */
     const u32 cnt0 = buf[0];
     const u32 one = !((u32)buf & 3u) && vt_bm_same((const u32 *)buf, 120, cnt0 | cnt0 << 16) == 120;
@@ -3604,10 +3924,42 @@ static int vt_bm_frame(u16 *buf, int n, int half)
                 if (size & 2u) kb += (trow >> 5) * ((size & 1u) ? 2u : 1u);
                 for (u32 j = 0; j <= two; j++) {
                     const u32 b = kb + (hb ^ j);
-                    if (b <= 1u && vt_bm_vote(b * 32u + row, bk[bi], nx - l, st)) rl[nrl++] = (u8)(b * 32u + row);
+                    if (b > 1u) continue;
+                    if (vt_bm_vote(b * 32u + row, bk[bi], nx - l, st)) rl[nrl++] = (u8)(b * 32u + row);
+                    if (nx - l < 8u && nseg < VT_BM_RT_MAX) {   /* a whole row is never a minority */
+                        seg[nseg].l = (u8)l; seg[nseg].nx = (u8)nx;
+                        seg[nseg].r = (u8)(b * 32u + row); seg[nseg].bi = (u8)bi;
+                        nseg++;
+                    }
                 }
             }
             l = nx;
+        }
+    }
+    /* s.104: a run whose band lost its row's vote takes a spare row (30 or
+     * 31 of the row's block) for its (row, banks) pair, two pairs a frame.
+     * Only runs of part of a row are recorded (above). */
+    u32 spk[2] = {0, 0};
+    u8 sprow[2] = {0xFF, 0xFF};
+    u8 segsp[VT_BM_RT_MAX];
+    for (u32 i = 0; i < nseg; i++) {
+        segsp[i] = 0xFF;
+        const u32 r = seg[i].r, key = bk[seg[i].bi];
+        if (key == vt_bm_rowkey[r]) continue;
+        u32 s2 = 0;
+        while (s2 < 2 && sprow[s2] != 0xFF && !(sprow[s2] == (r & 31u) && spk[s2] == key)) s2++;
+        if (s2 == 2) continue;
+        sprow[s2] = (u8)(r & 31u); spk[s2] = key;
+        segsp[i] = (u8)s2;
+        const u32 sr = (r & 32u) | (VT_BM_SPARE0 + s2);
+        if (vt_bm_rowstamp[sr] != st) {
+            vt_bm_rowstamp[sr] = st;
+            vt_bm_rowkey[sr] = key;
+            rl[nrl++] = (u8)sr;
+            if (vt_bm_rowsrc[sr] != (u8)((r & 31u) + 1u)) {   /* another source row: rebuild whole */
+                vt_bm_rowsrc[sr] = (u8)((r & 31u) + 1u);
+                vt_bm_rowok[sr] = 0;
+            }
         }
     }
     /* Buffers: rows on screen keep theirs; the others take a free one or the
@@ -3641,7 +3993,8 @@ static int vt_bm_frame(u16 *buf, int n, int half)
     for (u32 i = 0; i < nrl; i++) {
         const u32 r = rl[i];
         if (!vt_bm_rowbuf[r]) continue;
-        const u32 y = r & 31u, key = vt_bm_rowkey[r], k = r >> 5;
+        const u32 y = (r & 31u) >= VT_BM_SPARE0 ? vt_bm_rowsrc[r] - 1u : (r & 31u);
+        const u32 key = vt_bm_rowkey[r], k = r >> 5;
         const int same = vt_bm_rowok[r] && vt_bm_rowdec[r] == key;
         const u8 *nt = vt_bm_nt(k);
         const u32 *ntw = (const u32 *)(nt + y * 32u), *atw = (const u32 *)(nt + 0x3C0u + (y >> 2) * 8u);
@@ -3656,11 +4009,36 @@ static int vt_bm_frame(u16 *buf, int n, int half)
             }
             if (!mask && atw[0] == ra[0] && atw[1] == ra[1]) continue;
         }
-        vt_bm_row(r >> 5, y, key, vt_bm_rowbuf[r] - 1u, mask);
+        vt_bm_row(r >> 5, r & 31u, y, key, vt_bm_rowbuf[r] - 1u, mask);
         for (u32 w = 0; w < 8; w++) rn[w] = ntw[w];
         ra[0] = atw[0]; ra[1] = atw[1];
         vt_bm_rowdec[r] = key;
         vt_bm_rowok[r] = 1;
+    }
+    /* s.104: the runs that took a spare row show it: BG0VOFS moves the row
+     * part of each line's Y onto the spare, fine Y and bit 8 kept.  Only
+     * once the spare holds its decode (a buffer, built). */
+    {
+        const u32 side = (vt_bm_rt_buf[0] == 0 || vt_bm_rt_buf[0] == sb) ? 0u : 1u;
+        vt_bm_rt_buf[side] = sb;
+        u32 nr = vt_bm_rt_n[side];
+        for (u32 i = 0; i < nseg; i++) {
+            if (segsp[i] == 0xFF) continue;
+            const u32 sr = (seg[i].r & 32u) | (VT_BM_SPARE0 + segsp[i]);
+            if (!vt_bm_rowbuf[sr] || !vt_bm_rowok[sr]) continue;
+            for (u32 l = seg[i].l; l < seg[i].nx && nr < VT_BM_RT_MAX; l++) {
+                const u32 v = sb[l], cnt = buf[l];
+                const u32 ym = (cnt >> 14) & 2u ? 511u : 255u;
+                const u32 ty = (l + (v >> 16)) & ym;
+                const u32 nty = (ty & ~0xF8u) | ((VT_BM_SPARE0 + segsp[i]) << 3);
+                const u32 nv = ((((v >> 16) + nty - ty) & 0xFFFFu) << 16) | (v & 0xFFFFu);
+                if (nv == v) continue;
+                vt_bm_rt_line[side][nr] = (u8)l; vt_bm_rt_old[side][nr] = v; vt_bm_rt_new[side][nr] = nv;
+                nr++;
+                sb[l] = nv;
+            }
+        }
+        vt_bm_rt_n[side] = (u8)nr;
     }
     if (one) {                     /* every line alike: tag one value, store it 240 times */
         const u32 o = (cnt0 & 0x40u) ? (cnt0 >> 4) & 3u : (cnt0 >> 2) & 3u;
@@ -3677,6 +4055,22 @@ static int vt_bm_frame(u16 *buf, int n, int half)
 extern u8 _ppuctrl0;
 void vt_bands_frame_end(void)
 {
+    {   /* s.104: the bands for vt_spr_eva_update, published with the PIX16EN
+         * lines (vt_px_frame_end, below, flips vt_px_pub to this side) */
+        const u32 w = vt_px_pub ^ 1u;
+        const int n = vt_nband < VT_SB_MAX ? vt_nband : VT_SB_MAX;
+        _Static_assert(sizeof(VtBand) == 8, "vt_sb_w holds a VtBand in two words");
+        const u32 *src = (const u32 *)vt_band, *prev = vt_sb_w[w ^ 1u][0];
+        u32 *dst = vt_sb_w[w][0];
+        u32 diff = (u32)n ^ vt_sb_n[w ^ 1u];
+        for (int i = 0; i < 2 * n; i++) {
+            const u32 v = src[i];
+            diff |= v ^ prev[i];
+            dst[i] = v;
+        }
+        vt_sb_n[w] = (u8)n;
+        vt_sb_seq[w] = diff ? ++vt_sb_ctr : vt_sb_seq[w ^ 1u];
+    }
 #if VT_SPLIT_SLOTS
     /* bg0cntbuff persists across frames (double-buffered), so a line that was
      * a split band's line some frames ago would keep pointing at a slot that
@@ -3834,5 +4228,8 @@ void ppu_vt_state_apply(void)
     else _bg_cache_full = 1;
     /* the extension sprite slots' OBJ VRAM is not in the state */
     for (int s = 0; s < VT_EVA_SLOTS; s++) vt_eva_key[s] = 0;
+    vt_p4c.valid = 0;                      /* s.104 */
+    vt_p4dm_ok = 0;
+    vt_spr_p4_live = 0;
 }
 #endif
