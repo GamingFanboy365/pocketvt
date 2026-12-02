@@ -7515,3 +7515,230 @@ Not verified: real hardware; Tent past its first level and the 50 s session;
 a cart that reads $2000 for anything but a vblank wait (no other test cart's
 NES RAM moved, but that only says no read of it mattered); `LDA $2000` waits on VT02/VT03/VT09 chips,
 which get the status but not the BPL rule (no test cart has one).
+
+## 104. World Wide Top Scorer: 16-colour sprites under bank bands
+
+The user passed on a tester's report, with a screenshot, that World Wide Top
+Scorer "(both VT Variants) has a problem": the goalkeeper is garbled, and so
+is the text near the goal. The two dumps are a VT03 (NES 2.0 mapper 419.0,
+512K, 4bpp CHR) and a VT369 (256.13, 512K, CUBE Tech's encryption, the
+non-enhanced picture, the sound CPU HLE) of the same game. Both are in
+tools/regress/carts.json (33 carts now) and in the pocketvt_testroms.zip sent
+this session. 104a has the cause, 104b the fix, 104c its cost, 104d the
+results.
+
+### 104a. Sprite patterns from the bottom band's banks
+
+Both carts keep $2000 at $A8 (8x16 sprites) and draw every sprite in 16
+colours: $2010 is $86 (SP16EN, BK16EN, COLCOMP) on the penalty screens and
+$87 (PIX16EN as well) on the LEVEL and NO GOAL screens. Each frame is cut
+into CHR bank bands by mid-frame register writes. Furbtendulator's trace of
+the VT369 has $2016/$2017 written at lines 47 ($04/$06), 79 ($08/$0A), 125
+($0C/$0E), 191 ($10/$12) and 241 ($00/$02), and $2012-$2015 at 117 ($28-$2B)
+and 241 ($38-$3B). PocketVT records the same bands (vt_band; at NES 850 they
+start at lines 0, 48, 80, 120, 128 and 192). The background already follows
+them (the split slots and band map mode, s.77 and s.99), but sprites did not.
+The 2bpp stock path and its 4bpp copies (vt_chr4_buf into OBJ slots 8-15),
+the PIX16 pair slots (plain16, s.79) and vt_chr4_page_bank are all built from
+the registers as the frame ends, so every sprite took the bottom band's
+banks. The goalkeeper is 8x16 sprites with odd tiles (pages 4, 6 and 7) in
+rows 6-12, lines 48-111, where $2012-$2015 are $38-$3B. PocketVT drew it from
+$28-$2B, the pitch's tiles. The texts on the PIX16 screens sit in the upper
+bands in the same way.
+
+### 104b. Each sprite reads its own band's banks
+
+vt_bands_frame_end now snapshots the frame's bands (lines and $2012-$2017,
+each a VtBand of two words) into one side of vt_sb_w/vt_sb_n. vt_px_frame_end then publishes
+that side with the PIX16EN lines (vt_px_pub), so the vblank's
+vt_spr_eva_update sees the bands of the frame it draws. From the snapshot,
+vt_sb_derive gives every 8-line row a band (by line 8r + 1, the first line a
+sprite at OAM Y = 8r covers), every band its first row and its eight 1K page
+banks (pages 0-3 from $2016/$2017 even and odd, 4-7 from $2012-$2015, as
+vt_chr_sync_flush).
+
+A sprite whose band reads one of its pages from a bank other than the
+primary's gets a virtual page, 8-23: one per (page, bank) pair in a call,
+with its spr_cache_map entries at 64 + v*8, 128-255, which nothing used
+before. The rows whose band reads that page from that bank take the virtual
+page in vt_spr_vpage[row*8 + page]. update_sprites (ppu.s, both the 8x8 and
+the 8x16 loop) looks the table up on the redirect path, with the row and page
+index it already had: the entry is XORed into the bankbuffer's byte, so 0
+keeps it as it was and nothing has to be copied in frames without bands. It
+costs one instruction per sprite on the redirect path, and IWRAM 16 bytes on
+build_pvt and 32 on devkitARM (104d).
+
+There are two kinds of sprite slot behind the virtual pages. With PIX16EN
+(plain16, the text screens) vt_spr_eva_update builds 4KB pair-format slots,
+keyed by page and bank as before. When a frame has bands and every sprite is
+redirected, it uses eight of them, all of OBJ VRAM: the upper 16KB belongs to
+vt_obj4_overlay and the SP16EN copies, and neither runs then. Slots 4-7 are
+dropped whenever that stops (vt_spr_wide). Without PIX16EN or SPEXTEN
+($2010 = $86, the penalty screens) sprites went through the stock path. The
+new vt_spr_plain4 takes them over only when some sprite's band bank differs
+from the primary's. It redirects every sprite into 2KB slots in OBJ VRAM from
+0x06010000 (the extension slots, VT_EVA_SLOTS 8), keyed by page and 1K bank
+and decoded by vt_chr4_assemble_page_vram, as the split BG slots are. It
+builds at most two new pages a vblank. Otherwise the stock path runs as
+before. The 8x16 table comes from each tile's bit 0 (Furbtendulator's
+PatAddr), the 8x8 one from $2000 bit 3. The slots' format, which empties them
+when it changes, moved from a function-local static into EWRAM (vt_spr_fmt),
+since plain4 shares the slots and the slot table.
+
+### 104c. Its cost
+
+The first version took Top Scorer VT03's gameplay from 60 to 40-49 NES fps.
+cycprof at NES 930 charged 103K cycles a NES frame to vt_spr_plain4, plus 45K
+to the page-bank helper and its ARM-to-Thumb veneer, called per sprite and
+per row. Computing the bank table once per band brought that to 26K. The
+regression's speed session (WTS added to it) then measured the VT03 at 57.30
+to 56.26 mean, worst second 37 to 31, and the VT369 at 55.96 to 55.07.
+Profiled over the shot sequence (NES 640, the speed session's keys, 85 NES
+frames), the new core cost 6K cycles a NES frame more than main: 3.7K in
+vt_spr_eva_update, 1K in the vt_spr_vpage copy, the rest spread. That is
+enough to push frames that sit at the 60 fps budget over it, which matches
+the scattered 57 and 54 seconds in gameplay.
+
+Three changes. vt_sb_derive's tables are kept while the bands stay the same:
+vt_bands_frame_end gives a snapshot a new number (vt_sb_seq) only when its
+lines or registers differ from the previous frame's, and vt_sb_derive
+recomputes only for a new number. vt_spr_vpage is cleared only after a call
+that wrote it (vt_spr_vdirty), which is what the XOR form allows. And
+vt_spr_eva_update and vt_spr_plain4 are Thumb now (no caller needs ARM; from
+cart ROM with prefetch the Thumb build is faster). Over the same stretch the
+core now costs 295.8K cycles a NES frame against main's 297.1K, mostly
+because the virtual pages assemble fewer primary-page copies
+(vt_chr4_assemble_page_vram 23.6K against 28.0K).
+
+A first full regression run then showed Football Training VT03 and VT369
+slower (VT03 2651 to 2619 NES frames in 50 s). They have SP16EN sprites
+under five BG bank bands (s.99a), so vt_spr_plain4 ran there every frame.
+Its pictures against Furbtendulator were the same to the hundredth at all
+eight reference frames. Profiled in play (NES 900, the speed keys), the new
+core cost 12.6K cycles a NES frame more than main: 4.6K in vt_spr_plain4,
+almost all of it the scan for a sprite that needs a band's bank (in most
+frames there is none), 2.9K in the snapshot's byte-by-byte copy and compare,
+and 1.4K in page builds. vt_band is now word-aligned, so the snapshot copies
+and compares each band as two words (VtBand is 8 bytes; the pad byte is never
+written). vt_spr_plain4 first works out, per band, the pages it reads from a
+bank other than the primary's, and returns at once when there are none among
+the pages sprites can use. Otherwise it tests each sprite against its row's
+mask. That leaves 4.3K over main in Football Training's play (318.2K against
+313.9K), all of it in frames where a sprite does sit in another band's banks.
+
+The second run's one FAIL was Top Scorer VT369's state check (104d), and its
+VT03 speed was 57.30 to 56.80. Profiled in keeper play (NES 1500, the speed
+keys), vt_spr_plain4 cost 19.2K cycles a NES frame: there a sprite always
+needs another band's bank, so the whole pass ran every frame, each sprite
+through the virtual-page search and the slot search. Its result depends only
+on the bands, the primary banks, $2000's sprite bits and the set of
+(row, page) pairs the sprites use. vt_p4c keeps those of the last complete
+build with a copy of the slot keys and banks, and a frame that matches them
+only re-arms the redirect (vt_spr_mode_fill). The pages that differ per band
+are kept the same way (vt_p4dm, by vt_sb_seq and a copy of
+vt_chr4_page_bank). A build that skipped a page (two new pages a vblank, no
+virtual page left, PRG page 0 still in the slots) is not kept, so the next
+frame finishes it. Every other sprite path clears vt_p4c (vt_spr_eva_update
+past the plain4 call, and ppu_vt_state_apply). A rebuild now walks the
+distinct (row, page) pairs instead of the 64 sprites, and the OAM scan reads
+a word per sprite. In keeper play that is 6.8K: the OAM scan, which decides
+whether the build still applies, is most of it. The play stretch costs 253.4K
+cycles a NES frame against main's 247.5K, whose stock path drew the keeper
+from the wrong banks for 0.6K.
+
+The third run left one flicker frame on Aero Gyrodine (NES 115, build_pvt),
+a whole half-built title picture, and its boot 3-4 NES frames behind main's
+between GBA frames 120 and 180. Its profile showed render_tiles_2_loop
+running, which main never ran there, and vt_render_run's copies down from
+264 to 52 cycles a NES frame. vt_render_run (s.100) copies 4bpp tiles to BG
+and OBJ in place of the 2bpp re-render on SP16EN carts, but returns 0 while
+vt_spr16_active is set, for extension and pair-format sprites whose slots can
+cover OBJ VRAM above 0x06014000. vt_spr_plain4 sets vt_spr16_active, so on
+every frame it redirected, the 2bpp re-render came back with its cost and its
+2bpp tiles on screen until the 4bpp copy put them back (s.100's fault, on
+Aero's title for one frame). plain4's slots are the low 16KB only, so
+vt_render_run now runs under it (vt_spr_p4_live, set by plain4 and cleared by
+every other path and by a state load). Aero then passes, its boot on main's
+pace, and Football Training VT03's speed is 54.26 to 54.30 (it was 54.26 to
+53.98 before this).
+
+### 104d. Results
+
+Against Furbtendulator (compare_furb, Start at 200 and 400, A every 100
+frames from 600), the VT03 cart goes from 96.20, 96.09, 95.26 and 95.93% to
+97.68, 97.61, 99.01 and 97.43% at NES 850, 1000, 1200 and 1500, and the
+VT369 from 93.77, 94.80, 94.23, 96.82 and 94.23% to 97.77, 96.26, 97.97,
+97.97 and 97.97% at NES 700, 850, 1000, 1200 and 1500; NES 400 and 700 on
+the VT03 and NES 400 on the VT369 are unchanged (98.46, 99.47, 99.15). The
+goalkeeper, the advertising boards and the LEVEL and NO GOAL texts now match.
+What is left is mostly the players a step of animation apart. The VT369 cart
+also lacks a white line across the pitch near NES line 123, which the
+reference and the VT03 cart draw; main lacks it too, and it was not traced.
+The leads: the two carts program the VT timer differently ($4101 = $37 on the
+VT03, $64 on the VT369, whose $411C is $C0, bits 7 and 6), and the line sits
+by the band edges, 117 and 125 in the reference's trace against 120 and 128
+in PocketVT's band list (which cart that list came from was not noted).
+
+The VT369 cart shows a black screen on a -DVT369_SND_OFF build, so its state
+session runs with sound on (state_sound). Its NES RAM then differs from
+main's in $000E-$000F from NES 60 on, a counter that follows the sound HLE's
+GBA time: main differs from itself across the two toolchains there at 39 of
+45 dumped frames, so carts.json lists it as ram_benign. From NES 700 (play)
+the interrupt return addresses on the 6502 stack ($01F3-$01FC) and $0049
+also differ between main's own two builds, and on devkitARM this core's
+sprite positions drift from main's at NES 899; carts.json gives it
+drift_from 700. Before these entries, the second run counted $000E-$000F as
+a FAIL and the third $01FB at NES 900.
+
+regress.py against main (2b358fd), 33 carts on both toolchains
+(regress_out/s104f): 0 FAIL, 16 WARN, 50 PASS.
+
+Top Scorer VT03 on both: the state pictures differ at NES 800-1400 (the
+fix itself; RAM equal); speed 57.26 to 56.91 on build_pvt and 57.30 to 57.02
+on devkitARM, the worst second 39 to 44 and 37 to 39 (104c: the OAM scan in
+keeper play); on devkitARM one flicker frame at NES 655, the screen load of
+open item 9 (a NES frame spread over three GBA frames, main's own at NES
+655 in the third run). Top Scorer VT369 on both: drift_from and ram_benign
+as above, pictures as the VT03's, speed 55.96 to 55.67 and 55.70 with the
+sound-on drift. Football Training VT03 on both: 26-87 pixels at NES 60 and
+450, display phase, RAM equal; speed 54.26 to 54.30 on build_pvt and 54.52
+to 54.37 on devkitARM; Football Training VT369 is up, 52.09 to 52.50 and
+52.35 to 52.61. Sky Fighter VT09 on both: a flicker frame at NES 373 besides
+main's at 356; fgrab of GBA frames 440-446 shows the new core's GBA 444 is
+the picture of NES 374 (main's GBA 445, within a few hundred pixels) a GBA
+frame early, not a broken picture. Lucky Lawn Mower VT09 on devkitARM: a
+flicker frame at NES 662, the first picture after the level load's black
+screen shifted down by the late HBlank DMA set-up (s.87c), the kind main
+shows at NES 725 in the same session; the new core reaches that level 3 NES
+frames later (GBA 660-720, the load), with the same cost a NES frame as
+main's over the session (145.1K against 144.9K cycles over ~1064 NES
+frames), so the slip was not traced to a cost in this change. Jewel Master
+VT03 on devkitARM: a flicker frame at NES 507 besides main's at 509, its
+pause screen's garbled frames (open item 3; BKEXTEN, so plain4 never runs
+there), one NES frame later than main's. Jumper on build_pvt: its expected
+reference swing at NES 1000 (carts.json) and sound-on flicker 2 to 4; speed
+59.59 to 59.33 on build_pvt and 59.33 to 59.61 on devkitARM, the same pair
+swapped (s.103 had the swap the other way). Star Ally UM6578 on both: its
+known drift. Star Ally VT03 on both: display-phase pictures at NES 520, 600
+and 1400, RAM equal; build_pvt's play reference -0.06 at 700. VG Pocket on
+build_pvt: its launch race at NES ~854-903 (carts.json).
+
+Speed elsewhere, main to this core (build_pvt): Let's Count, Aero Gyrodine,
+Soccer 2009 60 to 60; Table Soccer VT03 59.52 to 59.50; Funny Coins 58.20
+to 58.17; Sky Fighter 58.70 to 58.72; Math Genius 256K 48.59 to 48.59; no
+other cart moved by more than its usual run-to-run spread.
+
+The smoke ROMs pass on both toolchains, the RAM-address lint is clean, there are
+no ROMs in git, and the 13 diagnostic defines build. Memory: IWRAM
+`__bss_end__` 0x03007B38 to 0x03007B48 on build_pvt and 0x03007B28 to
+0x03007B48 on devkitARM (update_sprites' two extra loads and XORs and their
+literal; all new C state is EWRAM_BSS); the core 159040 to 160720 bytes on
+build_pvt and 158812 to 160460 on devkitARM. spmin from power-on with the
+speed session's keys over 90M steps on build_pvt: lowest user stack
+0x03007BB4 on Top Scorer VT03, 0x03007BF4 on the VT369, 0x03007BBC on Funny
+Coins.
+
+Not verified: real hardware; vt_spr_plain4 with 8x8 sprites
+($2000 bit 3 table, no test cart); a frame needing more than 16 virtual
+pages or 8 slots at once (sprites past that keep their primary page); the
+VT369 pitch line.

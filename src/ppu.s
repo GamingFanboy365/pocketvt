@@ -3971,8 +3971,10 @@ dm11:
 	@add sprite number's KB position
 	add r4,r4,r1,lsr#14
 	@Get Bank number
+#if !VT_MODE
 	ldrb r4,[r8,r4]
-#if VT_MODE
+#else
+	@ s.104: r4 = row*8+page until the bankbuffer load below
 	@ SPEVA: when Sprite Address Extension is live, the sprite's CHR bank is
 	@ (page_bank<<3)|EVA with EVA = OAM byte2 bits 2-4 (r3 bits 18-20).  C
 	@ publishes a slot for each live (page,EVA) pair at spr_cache_map[64 +
@@ -3994,6 +3996,13 @@ dm11:
 	tsteq r3,#0x001C0000
 	moveq r1,#0
 	cmp r1,#0
+	@ s.104: vt_spr_vpage (ppu_vt.c vt_sb_fill) XORs the bankbuffer's
+	@ value into a virtual page (8-23) whose slots hold the banks of the
+	@ sprite's band in a raster-split frame; 0 leaves it as it is
+	ldrne r1,=vt_spr_vpage
+	ldrneb r1,[r1,r4]
+	ldrb r4,[r8,r4]
+	eorne r4,r4,r1
 	andne r1,r3,#0x001C0000
 	movne r4,r4,lsl#3
 	addne r4,r4,r1,lsr#18
@@ -4084,8 +4093,10 @@ dm12:
 	add r4,r4,r1,lsr#6
 	and r1,r3,#0xC000
 	add r4,r4,r1,lsr#14
+#if !VT_MODE
 	ldrb r4,[r8,r4]
-#if VT_MODE
+#else
+	@ s.104: r4 = row*8+page until the bankbuffer load below
 	@ SPEVA: when Sprite Address Extension is live, the sprite's CHR bank is
 	@ (page_bank<<3)|EVA with EVA = OAM byte2 bits 2-4 (r3 bits 18-20).  C
 	@ publishes a slot for each live (page,EVA) pair at spr_cache_map[64 +
@@ -4107,6 +4118,13 @@ dm12:
 	tsteq r3,#0x001C0000
 	moveq r1,#0
 	cmp r1,#0
+	@ s.104: vt_spr_vpage (ppu_vt.c vt_sb_fill) XORs the bankbuffer's
+	@ value into a virtual page (8-23) whose slots hold the banks of the
+	@ sprite's band in a raster-split frame; 0 leaves it as it is
+	ldrne r1,=vt_spr_vpage
+	ldrneb r1,[r1,r4]
+	ldrb r4,[r8,r4]
+	eorne r4,r4,r1
 	andne r1,r3,#0x001C0000
 	movne r4,r4,lsl#3
 	addne r4,r4,r1,lsr#18
