@@ -7672,12 +7672,10 @@ VT369 from 93.77, 94.80, 94.23, 96.82 and 94.23% to 97.77, 96.26, 97.97,
 the VT03 and NES 400 on the VT369 are unchanged (98.46, 99.47, 99.15). The
 goalkeeper, the advertising boards and the LEVEL and NO GOAL texts now match.
 What is left is mostly the players a step of animation apart. The VT369 cart
-also lacks a white line across the pitch near NES line 123, which the
-reference and the VT03 cart draw; main lacks it too, and it was not traced.
-The leads: the two carts program the VT timer differently ($4101 = $37 on the
-VT03, $64 on the VT369, whose $411C is $C0, bits 7 and 6), and the line sits
-by the band edges, 117 and 125 in the reference's trace against 120 and 128
-in PocketVT's band list (which cart that list came from was not noted).
+also drew a white line across the pitch at NES line 127 that Furbtendulator's
+VT369 does not (its VT03 does); 104e has the cause and the fix. Correction to
+104a: the band starts 0, 48, 80, 120, 128 and 192 are the VT03's; the VT369's
+are 0, 48, 80, 118, 126 and 192, and both match Furbtendulator's writes.
 
 The VT369 cart shows a black screen on a -DVT369_SND_OFF build, so its state
 session runs with sound on (state_sound). Its NES RAM then differs from
@@ -7740,5 +7738,52 @@ Coins.
 
 Not verified: real hardware; vt_spr_plain4 with 8x8 sprites
 ($2000 bit 3 table, no test cart); a frame needing more than 16 virtual
-pages or 8 slots at once (sprites past that keep their primary page); the
-VT369 pitch line.
+pages or 8 slots at once (sprites past that keep their primary page).
+
+### 104e. A map row across a bank switch (the VT369's pitch line)
+
+The user asked for the pitch line next. 104d first had it the wrong way
+round: compare_furb's sheet is reference | PocketVT | mismatches, and it is
+PocketVT that draws a white line at NES line 127 on the VT369 cart, where
+Furbtendulator's VT369 shows grass. Its VT03 shows the line, and so does
+PocketVT on both.
+
+The two carts make the same splits at different lines. Furbtendulator's
+trace of NES frame 999 has the VT03 writing $2016/$2017 at lines 47, 79, 127
+(dots 289-313) and 191 and $2012-$2015 at 119, and the VT369 at 47, 79, 125
+and 191 and 117; the VT369's timer counts are its own ($2F, $1F, $25, $07,
+$41, $54 against $2E, $1E, $26, $07, $3E, $64). The background reads $0000
+($2000 = $A8), so $2016/$2017 are its banks: on the VT03 the bank with the
+white line holds through line 127, on the VT369 it ends at 125. PocketVT's
+bands, read from vt_sb_w at NES ~1260 with peek, match both exactly (VT03 0,
+48, 80, 120, 128, 192; VT369 0, 48, 80, 118, 126, 192).
+
+So the fault is in band map mode (s.99a), which this game uses with five BG
+bank sets a frame. It decodes each 8-line map row with the banks the
+majority of its lines show (vt_bm_vote). With this scroll, map row 15 is NES
+lines 120-127: on the VT369 six lines vote for $08/$0A and two for $0C/$0E,
+so lines 126-127 were drawn from $08/$0A, the white line. On the VT03 the
+switch falls on the row's edge.
+
+A run of lines whose band lost its row's vote now takes a spare map row:
+row 30 or 31 of the same screen block (never shown, as a NES nametable has 30
+rows; the scan skips them), decoded from the same nametable row's names and
+attributes with that band's banks (vt_bm_row takes a source row, kept in
+vt_bm_rowsrc; a new source row rebuilds the spare whole). Spares take row
+buffers like any row. Once a spare holds its decode, each of the run's lines
+gets a BG0VOFS that moves the row part of its Y onto the spare, the fine Y
+and bit 8 kept. Two (row, banks) pairs a frame have a spare; more keep the
+majority's tiles as before. The line-240 fill keeps a scroll buffer whose
+scroll did not change in the frame, so every retargeted line is recorded
+with its old value (vt_bm_rt_*, per buffer) and put back before vt_bm_frame
+scans that buffer again, when it still holds the new value; vt_bm_leave puts
+back both buffers, and a cart load drops the records. update_sprites reads
+only the low half's pattern-table byte from the scroll buffer, so sprites do
+not move.
+
+The VT369 against Furbtendulator goes from 97.77, 96.26 and 97.97% to
+98.81, 97.24 and 99.01% at NES 700, 850 and 1000-1500 (780 mismatched pixels
+to 382 at NES 1000); the VT03 is unchanged, and so is NES 400 on both. The
+NO GOAL text still differs by its outline on the VT369 (it did before: its
+PIX16 sprites sit about a pixel off; not traced).
+

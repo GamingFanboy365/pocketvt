@@ -3678,6 +3678,19 @@ EWRAM_BSS u8  vt_bm_stamp;
 EWRAM_BSS u8  vt_bm_calm;
 EWRAM_BSS u32 vt_bm_mode;                 /* vt_split_mode_word() the buffers were decoded in */
 EWRAM_BSS u32 vt_bm_stat[4];              /* diagnostic: frames, rows rebuilt, tiles decoded, rows with no buffer */
+/* s.104: a map row whose lines show two bands (a bank switch inside its 8
+ * lines) keeps the majority's decode; the other band's lines are pointed by
+ * their BG0VOFS at a spare map row (30 or 31 of the same screen block, never
+ * a NES nametable row) decoded from the same names with that band's banks.
+ * vt_bm_rowsrc: the nametable row a spare was last built from (+1, 0 none).
+ * The retargeted scrollbuff lines are put back before that buffer is scanned
+ * again (the line-240 fill keeps a buffer whose scroll did not change). */
+#define VT_BM_SPARE0 30u
+#define VT_BM_RT_MAX 64
+EWRAM_BSS u8  vt_bm_rowsrc[VT_BM_ROWS];
+EWRAM_BSS u32 *vt_bm_rt_buf[2];
+EWRAM_BSS u8  vt_bm_rt_n[2], vt_bm_rt_line[2][VT_BM_RT_MAX];
+EWRAM_BSS u32 vt_bm_rt_old[2][VT_BM_RT_MAX], vt_bm_rt_new[2][VT_BM_RT_MAX];
 #ifdef VT_BM_LOG
 EWRAM_BSS u8 vt_bm_log_n, vt_bm_log_line[VT_MAXB];
 EWRAM_BSS u32 vt_bm_log_key[VT_MAXB];
@@ -3687,21 +3700,38 @@ static const u8 *vt_bm_nt(u32 k) { return (const u8 *)vt_bk_consts[1] + k * 0x40
 
 static void vt_bm_clear(void)
 {
-    for (u32 r = 0; r < VT_BM_ROWS; r++) { vt_bm_rowbuf[r] = 0; vt_bm_rowok[r] = 0; }
+    for (u32 r = 0; r < VT_BM_ROWS; r++) { vt_bm_rowbuf[r] = 0; vt_bm_rowok[r] = 0; vt_bm_rowsrc[r] = 0; }
     for (u32 b = 0; b < VT_BM_BUFS; b++) vt_bm_bufrow[b] = 0;
+}
+
+/* s.104: put back the lines a spare row took in scroll buffer sb (both
+ * when sb is NULL), unless the line-240 fill has rewritten them since. */
+static void vt_bm_rt_restore(u32 *sb)
+{
+    for (u32 i = 0; i < 2; i++) {
+        u32 *b = vt_bm_rt_buf[i];
+        if (!b || (sb && b != sb)) continue;
+        for (u32 j = 0; j < vt_bm_rt_n[i]; j++) {
+            const u32 l = vt_bm_rt_line[i][j];
+            if (b[l] == vt_bm_rt_new[i][j]) b[l] = vt_bm_rt_old[i][j];
+        }
+        vt_bm_rt_n[i] = 0;
+        vt_bm_rt_buf[i] = 0;
+    }
 }
 
 /* Map row `row` of screen block 12 + k onto row buffer b: every cell's map
  * entry, and the tiles of the cells in mask decoded from the banks packed in
  * key (one byte per 64-tile page), as vt_chr4/2_assemble_page_vram decode a
- * page. */
+ * page.  Names and attributes come from nametable row srow (s.104: a spare
+ * row's source; row itself otherwise). */
 __attribute__((target("arm"), noinline))
-static void vt_bm_row(u32 k, u32 row, u32 key, u32 b, u32 mask)
+static void vt_bm_row(u32 k, u32 row, u32 srow, u32 key, u32 b, u32 mask)
 {
     const u8 *nt = vt_bm_nt(k);
     volatile u16 *map = (volatile u16 *)vt_bk_consts[3] + k * 0x400u + row * 32u;
-    const u8 *ab = nt + 0x3C0u + (row >> 2) * 8u;
-    const u32 ash = (row & 2u) << 1;
+    const u8 *ab = nt + 0x3C0u + (srow >> 2) * 8u;
+    const u32 ash = (srow & 2u) << 1;
     for (u32 c = 0; c < 32; c++)
         map[c] = (u16)((b * 32u + c) | (((ab[c >> 2] >> (ash | (c & 2u))) & 3u) << 12));
     if (!mask) return;
@@ -3718,7 +3748,7 @@ static void vt_bm_row(u32 k, u32 row, u32 key, u32 b, u32 mask)
     volatile u32 *dst = (volatile u32 *)(0x06008000u + b * 1024u);
     for (u32 c = 0; c < 32; c++, dst += 8) {
         if (!(mask & (1u << c))) continue;
-        const u32 n = nt[row * 32u + c];
+        const u32 n = nt[srow * 32u + c];
         if (bpp4) {
             const u32 s0 = src[n >> 6] + (n & 63u) * 32u;
             for (u32 r = 0; r < 8; r++) {
@@ -3755,6 +3785,7 @@ static void vt_bm_leave(u16 *cur)
         }
     }
     vt_lines_restore(cur, 0, 240);
+    vt_bm_rt_restore(0);           /* s.104 */
     vt_bm_clear();
     vt_bm_live = 0;                /* blocks 2/3 go back to the slots, which are all invalid */
 }
@@ -3762,6 +3793,8 @@ static void vt_bm_leave(u16 *cur)
 /* A new cart or a loaded state: the map is plain again (loadcart). */
 static void vt_bm_reset(void)
 {
+    vt_bm_rt_n[0] = vt_bm_rt_n[1] = 0;      /* s.104: the scroll buffers are refilled */
+    vt_bm_rt_buf[0] = vt_bm_rt_buf[1] = 0;
     vt_bm_clear();
     vt_bm_live = 0;
     vt_bm_calm = 0;
@@ -3827,6 +3860,8 @@ static u32 vt_bm_cmp8(const u32 *a, const u32 *b)
  * blocks 2/3 cannot be had (no PRG twin): the slots carry on. */
 static int vt_bm_frame(u16 *buf, int n, int half)
 {
+    u32 *const sb = (u32 *)_scrollbuff;
+    vt_bm_rt_restore(sb);          /* s.104: this buffer's spare-row lines, as filled */
     if (!vt_prg_evict()) return 0;
     if (!vt_bm_live) {
         vt_split_valid[0] = vt_split_valid[1] = vt_split_valid[2] = 0;
@@ -3860,9 +3895,11 @@ static int vt_bm_frame(u16 *buf, int n, int half)
      * bits; bg0cntbuff the screen base and size (cart.s m0000-m0123).  Lines
      * with the same pair in one band form a run, which crosses a map row
      * every 8 lines. */
-    const u32 *sb = (const u32 *)_scrollbuff;
     u8 rl[VT_BM_ROWS];             /* the rows on screen, in claim order */
     u32 nrl = 0;
+    /* s.104: each run's lines, map row and band, for the spare rows below */
+    struct { u8 l, nx, r, bi; } seg[VT_BM_RT_MAX];
+    u32 nseg = 0;
     /* one: every line has the same BG0CNT (still screens), checked two lines a word */
     const u32 cnt0 = buf[0];
     const u32 one = !((u32)buf & 3u) && vt_bm_same((const u32 *)buf, 120, cnt0 | cnt0 << 16) == 120;
@@ -3887,10 +3924,41 @@ static int vt_bm_frame(u16 *buf, int n, int half)
                 if (size & 2u) kb += (trow >> 5) * ((size & 1u) ? 2u : 1u);
                 for (u32 j = 0; j <= two; j++) {
                     const u32 b = kb + (hb ^ j);
-                    if (b <= 1u && vt_bm_vote(b * 32u + row, bk[bi], nx - l, st)) rl[nrl++] = (u8)(b * 32u + row);
+                    if (b > 1u) continue;
+                    if (vt_bm_vote(b * 32u + row, bk[bi], nx - l, st)) rl[nrl++] = (u8)(b * 32u + row);
+                    if (nseg < VT_BM_RT_MAX) {
+                        seg[nseg].l = (u8)l; seg[nseg].nx = (u8)nx;
+                        seg[nseg].r = (u8)(b * 32u + row); seg[nseg].bi = (u8)bi;
+                        nseg++;
+                    }
                 }
             }
             l = nx;
+        }
+    }
+    /* s.104: a run whose band lost its row's vote takes a spare row (30 or
+     * 31 of the row's block) for its (row, banks) pair, two pairs a frame. */
+    u32 spk[2] = {0, 0};
+    u8 sprow[2] = {0xFF, 0xFF};
+    u8 segsp[VT_BM_RT_MAX];
+    for (u32 i = 0; i < nseg; i++) {
+        segsp[i] = 0xFF;
+        const u32 r = seg[i].r, key = bk[seg[i].bi];
+        if (key == vt_bm_rowkey[r]) continue;
+        u32 s2 = 0;
+        while (s2 < 2 && sprow[s2] != 0xFF && !(sprow[s2] == (r & 31u) && spk[s2] == key)) s2++;
+        if (s2 == 2) continue;
+        sprow[s2] = (u8)(r & 31u); spk[s2] = key;
+        segsp[i] = (u8)s2;
+        const u32 sr = (r & 32u) | (VT_BM_SPARE0 + s2);
+        if (vt_bm_rowstamp[sr] != st) {
+            vt_bm_rowstamp[sr] = st;
+            vt_bm_rowkey[sr] = key;
+            rl[nrl++] = (u8)sr;
+            if (vt_bm_rowsrc[sr] != (u8)((r & 31u) + 1u)) {   /* another source row: rebuild whole */
+                vt_bm_rowsrc[sr] = (u8)((r & 31u) + 1u);
+                vt_bm_rowok[sr] = 0;
+            }
         }
     }
     /* Buffers: rows on screen keep theirs; the others take a free one or the
@@ -3924,7 +3992,8 @@ static int vt_bm_frame(u16 *buf, int n, int half)
     for (u32 i = 0; i < nrl; i++) {
         const u32 r = rl[i];
         if (!vt_bm_rowbuf[r]) continue;
-        const u32 y = r & 31u, key = vt_bm_rowkey[r], k = r >> 5;
+        const u32 y = (r & 31u) >= VT_BM_SPARE0 ? vt_bm_rowsrc[r] - 1u : (r & 31u);
+        const u32 key = vt_bm_rowkey[r], k = r >> 5;
         const int same = vt_bm_rowok[r] && vt_bm_rowdec[r] == key;
         const u8 *nt = vt_bm_nt(k);
         const u32 *ntw = (const u32 *)(nt + y * 32u), *atw = (const u32 *)(nt + 0x3C0u + (y >> 2) * 8u);
@@ -3939,11 +4008,36 @@ static int vt_bm_frame(u16 *buf, int n, int half)
             }
             if (!mask && atw[0] == ra[0] && atw[1] == ra[1]) continue;
         }
-        vt_bm_row(r >> 5, y, key, vt_bm_rowbuf[r] - 1u, mask);
+        vt_bm_row(r >> 5, r & 31u, y, key, vt_bm_rowbuf[r] - 1u, mask);
         for (u32 w = 0; w < 8; w++) rn[w] = ntw[w];
         ra[0] = atw[0]; ra[1] = atw[1];
         vt_bm_rowdec[r] = key;
         vt_bm_rowok[r] = 1;
+    }
+    /* s.104: the runs that took a spare row show it: BG0VOFS moves the row
+     * part of each line's Y onto the spare, fine Y and bit 8 kept.  Only
+     * once the spare holds its decode (a buffer, built). */
+    {
+        const u32 side = (vt_bm_rt_buf[0] == 0 || vt_bm_rt_buf[0] == sb) ? 0u : 1u;
+        vt_bm_rt_buf[side] = sb;
+        u32 nr = vt_bm_rt_n[side];
+        for (u32 i = 0; i < nseg; i++) {
+            if (segsp[i] == 0xFF) continue;
+            const u32 sr = (seg[i].r & 32u) | (VT_BM_SPARE0 + segsp[i]);
+            if (!vt_bm_rowbuf[sr] || !vt_bm_rowok[sr]) continue;
+            for (u32 l = seg[i].l; l < seg[i].nx && nr < VT_BM_RT_MAX; l++) {
+                const u32 v = sb[l], cnt = buf[l];
+                const u32 ym = (cnt >> 14) & 2u ? 511u : 255u;
+                const u32 ty = (l + (v >> 16)) & ym;
+                const u32 nty = (ty & ~0xF8u) | ((VT_BM_SPARE0 + segsp[i]) << 3);
+                const u32 nv = ((((v >> 16) + nty - ty) & 0xFFFFu) << 16) | (v & 0xFFFFu);
+                if (nv == v) continue;
+                vt_bm_rt_line[side][nr] = (u8)l; vt_bm_rt_old[side][nr] = v; vt_bm_rt_new[side][nr] = nv;
+                nr++;
+                sb[l] = nv;
+            }
+        }
+        vt_bm_rt_n[side] = (u8)nr;
     }
     if (one) {                     /* every line alike: tag one value, store it 240 times */
         const u32 o = (cnt0 & 0x40u) ? (cnt0 >> 4) & 3u : (cnt0 >> 2) & 3u;

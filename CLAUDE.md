@@ -312,6 +312,10 @@ states, sound) and s.77-78 (raster-split slots, speed).
   row on screen (blocks 12/13) owns one, decoded with its band's banks (a vote
   over the frame's scrollbuff/bg0cntbuff lines); per-cell redecode from a
   row snapshot; back to the slots after 60 calm frames (VT_BM_CALM).
+  s.104e: a run of lines whose band lost its map row's vote shows a spare
+  row (30/31 of the block, decoded from the same names with its banks) by
+  its BG0VOFS; the retargeted scrollbuff lines (vt_bm_rt_*) are put back
+  before vt_bm_frame scans that buffer again and on vt_bm_leave.
   vt_bm_live is the byte after vt_bkexten_live (vt_bg_owner[2]); ppu.s's two
   map writers read both with one ldrh. `-DVT_BM_LOG` logs the decisions.
   A video DMA into the nametables goes straight to NT RAM while it is live
@@ -514,9 +518,10 @@ states, sound) and s.77-78 (raster-split slots, speed).
    at its first $4107 write, where Furbtendulator maps 1/6/7 (s.98b): real
    dumps carry no CHR-ROM, Soccer 2009's 256K one works; check before a cart
    with a small CHR-ROM turns up.
-1. s.104 leftovers: World Wide Top Scorer VT369 lacks the white pitch line
-   at about line 165 that Furbtendulator and the VT03 cart draw (main too;
-   not traced). Virtual pages: 16 a frame; vt_spr_plain4 builds two pages a
+1. s.104 leftovers: World Wide Top Scorer VT369's NO GOAL text (PIX16
+   sprites) sits about a pixel off Furbtendulator's (main too; not traced).
+   Band map mode has two spare rows a frame for straddling map rows (104e).
+   Virtual pages: 16 a frame; vt_spr_plain4 builds two pages a
    vblank and its 8x8 case ($2000 bit 3 table) is untested; mixed PIX16
    frames (Let's Count) take bands with four 4KB slots; SPEXTEN sprites
    keep the bottom band's banks.
