@@ -147,7 +147,7 @@ stay the same (vt_p4c, vt_p4dm; any other sprite path or a state load clears
 it), and vt_render_run stays on under it (vt_spr_p4_live: its slots are the
 low 16KB of OBJ VRAM). Band tables are kept while the bands are unchanged
 (vt_sb_seq/vt_sb_derive). Top Scorer VT03 56.9-57.0 fps, ~0.3 under main
-(the OAM scan in keeper play)), s.103 (Tent, VT369 256.13, reported as "no button
+(the OAM scan in keeper play); s.104e: band map mode shows a map row split by a bank switch with each band's tiles, through two spare rows a frame), s.103 (Tent, VT369 256.13, reported as "no button
 starts the game" and slow: it waits for vblank in LDA $2000 / BPL with NMI
 off, and a OneBus PPU reads $2000 as $2002 (Furbtendulator
 PPU_OneBus::IntRead; $3000 too on non-VT369, $2008+ stays open bus):

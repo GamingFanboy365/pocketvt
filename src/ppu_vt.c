@@ -3926,7 +3926,7 @@ static int vt_bm_frame(u16 *buf, int n, int half)
                     const u32 b = kb + (hb ^ j);
                     if (b > 1u) continue;
                     if (vt_bm_vote(b * 32u + row, bk[bi], nx - l, st)) rl[nrl++] = (u8)(b * 32u + row);
-                    if (nseg < VT_BM_RT_MAX) {
+                    if (nx - l < 8u && nseg < VT_BM_RT_MAX) {   /* a whole row is never a minority */
                         seg[nseg].l = (u8)l; seg[nseg].nx = (u8)nx;
                         seg[nseg].r = (u8)(b * 32u + row); seg[nseg].bi = (u8)bi;
                         nseg++;
@@ -3937,7 +3937,8 @@ static int vt_bm_frame(u16 *buf, int n, int half)
         }
     }
     /* s.104: a run whose band lost its row's vote takes a spare row (30 or
-     * 31 of the row's block) for its (row, banks) pair, two pairs a frame. */
+     * 31 of the row's block) for its (row, banks) pair, two pairs a frame.
+     * Only runs of part of a row are recorded (above). */
     u32 spk[2] = {0, 0};
     u8 sprow[2] = {0xFF, 0xFF};
     u8 segsp[VT_BM_RT_MAX];

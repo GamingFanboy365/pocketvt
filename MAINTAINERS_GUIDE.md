@@ -7781,9 +7781,35 @@ back both buffers, and a cart load drops the records. update_sprites reads
 only the low half's pattern-table byte from the scroll buffer, so sprites do
 not move.
 
+The first version recorded every run of every map row, and the regression
+run on it (regress_out/s104g) had Football Training VT03 at 54.30 to 53.76
+NES fps and VT369 at 52.50 to 52.00 against the commit before. Profiled in
+play (NES 900, the speed keys), vt_bm_frame cost 27.3K cycles a NES frame
+against 22.3K; no row went without a buffer, and the spares decoded ~128
+more tiles over the run, so it was the bookkeeping. A run covering a whole
+map row can never be the minority, so only runs of part of a row are
+recorded now: vt_bm_frame 22.5K, the frame 313.2K against 313.4K.
+
 The VT369 against Furbtendulator goes from 97.77, 96.26 and 97.97% to
 98.81, 97.24 and 99.01% at NES 700, 850 and 1000-1500 (780 mismatched pixels
 to 382 at NES 1000); the VT03 is unchanged, and so is NES 400 on both. The
 NO GOAL text still differs by its outline on the VT369 (it did before: its
 PIX16 sprites sit about a pixel off; not traced).
+
+regress.py against main (2b358fd) with 104e, 33 carts on both toolchains
+(regress_out/s104h): 0 FAIL, 17 WARN, 49 PASS. Top Scorer VT369's play
+reference is now +5.04 at NES 700 and +2.47 at 1000 and 1400 over main on
+devkitARM; its speed 55.96 to 55.50 on build_pvt and 55.70 on devkitARM
+(sound on: its state follows GBA time), Top Scorer VT03 57.26 to 56.89 and
+57.30 to 56.93. Football Training VT03 54.26 to 54.22 and 54.52 to 54.37,
+VT369 52.35 to 52.48 on devkitARM (PASS on build_pvt); its devkitARM std
+reference -0.06 at NES 700 is the sound-on drift seen in s.103. VG Pocket
+shows its launch race on both toolchains this run (NES 853-902, flicker 2
+to 4 on build_pvt and 3 to 1 on devkitARM). The other WARNs are those of
+104d: Football Training VT03's display phase, Jewel Master VT03's pause
+frames, Jumper's swing, Lucky Lawn Mower VT09's shifted frame at NES 662,
+Sky Fighter VT09's early frame at NES 373, the Star Ally drifts and display
+phase, and the Top Scorer state entries in carts.json. The smoke ROMs pass
+on both toolchains, the lint is clean, the 13 diagnostic defines build, and
+IWRAM `__bss_end__` stays 0x03007B48 on both (all new state is EWRAM_BSS).
 
