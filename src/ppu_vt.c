@@ -655,6 +655,10 @@ static u8 vt_chr_sync_pending = 0;
  * numbers kept the old window) */
 static u32 vt_chr_applied[8] = {0xFFFFFFFFu,0,0,0,0,0,0,0};
 static u8  vt_chr_applied_mode = 0xFF;
+/* s.105: the last flush ran while vt_render_run owned the BG and OBJ tile
+ * writes (vt_render_owns); 0 makes the next flush copy and mark every page */
+EWRAM_BSS u8 vt_chr_applied_owned;
+static int vt_render_owns(void);
 
 void vt_chr_sync_from_prg(void)
 {
@@ -745,13 +749,25 @@ static void vt_chr_sync_flush(void)
     page_bank[6] =  R[2];                   // $2014
     page_bank[7] =  R[3];                   // $2015
 
+    /* s.105: chg = the 1K pages whose bank changed.  While vt_render_run
+     * owns the tile writes (16-colour sprites, no BKEXTEN; vt_render_owns),
+     * at this flush and the last, only those pages are copied and marked:
+     * the others' 2bpp window, 4bpp buffer and VRAM tiles still hold their
+     * banks' content, and no 2bpp render can have written them (a render it
+     * declines marks its pages for vt_chr4_copy_to_vram, s.97).  Football
+     * Training animates its sprites by switching two of the eight pages:
+     * each switch re-rendered all 512 tiles to BG and OBJ (~105K cycles). */
+    u32 chg = 0;
+    const int owned = four_bpp && vt_render_owns();
     {   /* No-op skip: redundant banking rewrites are the common case during
            the transition storm; identical effective banks = nothing to do. */
-        int same = (vt_chr_applied_mode == (u8)four_bpp);
-        for (int p = 0; same && p < 8; p++) if (vt_chr_applied[p] != page_bank[p]) same = 0;
-        if (same) return;
+        const int same_mode = (vt_chr_applied_mode == (u8)four_bpp);
+        for (int p = 0; p < 8; p++) if (vt_chr_applied[p] != page_bank[p]) chg |= 1u << p;
+        if (same_mode && !chg) return;
+        if (!same_mode || !owned || !vt_chr_applied_owned) chg = 0xFF;
         for (int p = 0; p < 8; p++) vt_chr_applied[p] = page_bank[p];
         vt_chr_applied_mode = (u8)four_bpp;
+        vt_chr_applied_owned = (u8)owned;
     }
 
     // rommask is the PRG-ROM address mask (= romsize-1), guaranteed power-of-2
@@ -781,6 +797,7 @@ static void vt_chr_sync_flush(void)
         // vt_chr4_rebuild_if_dirty() do it at most once per frame (Piece 2
         // will call that from the frame/vblank hook and display the result).
         for (int p = 0; p < 8; p++) {
+            if (!((chg >> p) & 1u)) continue;          /* s.105 */
             u32 phys_1k = vt_chr_bank_byte_offset(page_bank[p]) >> 10;
             u32 src_off = (phys_1k * 2048u) & mask;
             u8 *src = cbase + src_off;
@@ -814,6 +831,14 @@ static void vt_chr_sync_flush(void)
     // only the rebuilt 4bpp pages to VRAM: Aero Gyrodine then showed 2bpp
     // renders of some tiles, which pages depending on the code's timing.
     // Everything as before; guide s.99g.)
+    if (chg != 0xFF) {             /* s.105: the changed pages' tiles only */
+        for (int p = 0; p < 8; p++) {
+            if (!((chg >> p) & 1u)) continue;
+            for (int i = 0; i < 64; i++) dirty_tiles[p * 64 + i] = 0xFF;
+            for (int i = 0; i < 4; i++) dirty_rows[p * 4 + i] = 0xFF;
+        }
+        return;
+    }
     for (int i = 0; i < 512; i++) dirty_tiles[i] = 0xFF;
     for (int i = 0; i <  32; i++) dirty_rows[i]  = 0xFF;
 }
@@ -996,10 +1021,46 @@ static int vt_pal_same(void)
     for (int i = 0; i < VT_PALETTE_SIZE / 4; i++) if (vt_pal_built[i] != src[i]) return 0;
     return 1;
 }
+/* s.105: what the last build wrote to GBA palette RAM (BG 0-63, OBJ 0-63)
+ * and the cart-fixed inputs it does not keep in vt_pal_built_2010. */
+EWRAM_BSS static u32 vt_pal_out[64];
+EWRAM_BSS static u32 vt_pal_out_key;
+static u32 vt_pal_key(void)
+{
+    return (u32)vt_dac_variant | (u32)vt_console << 8 | (u32)vt_active << 16 | 0x01000000u;
+}
+/* s.105: the build is a pure function of $2010, palette RAM bytes 0-255
+ * (indices up to $7F, | $80 for COLCOMP) and the cart's DAC and console.
+ * With those unchanged, and the GBA palette entries it writes still holding
+ * what it wrote, a build would store the same values: skip it.  The palette
+ * RAM compare keeps the "repair" role of s21b48's warning below (run_palette,
+ * menus or anything else that wrote these entries makes it rebuild). */
+__attribute__((target("arm"), noinline))
+static int vt_pal_unchanged(void)
+{
+    if (vt_pal_built_2010 != (vt_reg_2010 | 0x100) || vt_pal_out_key != vt_pal_key()) return 0;
+    const u32 *src = (const u32 *)vt_palette_ram;
+    for (int i = 0; i < 64; i += 4)
+        if ((vt_pal_built[i] ^ src[i]) | (vt_pal_built[i + 1] ^ src[i + 1]) |
+            (vt_pal_built[i + 2] ^ src[i + 2]) | (vt_pal_built[i + 3] ^ src[i + 3])) return 0;
+    const volatile u32 *bg = (const volatile u32 *)0x05000000, *ob = (const volatile u32 *)0x05000200;
+    const u32 do_bg = (vt_reg_2010 & 0x02) != 0;
+    for (int i = 0; i < 32; i += 4) {
+        if (do_bg && ((bg[i] ^ vt_pal_out[i]) | (bg[i + 1] ^ vt_pal_out[i + 1]) |
+                      (bg[i + 2] ^ vt_pal_out[i + 2]) | (bg[i + 3] ^ vt_pal_out[i + 3]))) return 0;
+        if ((ob[i] ^ vt_pal_out[32 + i]) | (ob[i + 1] ^ vt_pal_out[33 + i]) |
+            (ob[i + 2] ^ vt_pal_out[34 + i]) | (ob[i + 3] ^ vt_pal_out[35 + i])) return 0;
+    }
+    return 1;
+}
+
 static void vt_build_16color_palette(void)
 {
     // Only meaningful in 16-colour mode with COLCOMP=0.
     if (!(vt_reg_2010 & 0x06)) return;   // neither plane 16-colour
+#ifndef VALUE_SENTINEL
+    if (vt_pal_unchanged()) return;      /* s.105 */
+#endif
     // s21b59: COLCOMP (12-bit colour) is handled HERE too now -- it used to
     // bail, which left pixel values 4-15 pointing at palette entries nobody
     // filled, so 16-colour COLCOMP games (Aero Gyrodine, Hex City X:
@@ -1070,7 +1131,9 @@ static void vt_build_16color_palette(void)
      * Other code (run_palette, the legacy sprite path) also writes GBA
      * palette RAM, so this rebuild is partly a REPAIR of those writes, not
      * just a projection of vt_palette_ram.  It is NOT a pure function of its
-     * inputs and must run every frame.
+     * inputs and must run every frame.  (s.105: vt_pal_unchanged skips it
+     * only when the GBA palette entries it writes still hold its last
+     * output, which keeps the repair.)
      *
      * EWRAM_BSS on the statics is mandatory: IWRAM has ~508 free bytes
      * between .bss and the usr stack (guide section 4), and putting these in
@@ -1150,6 +1213,11 @@ static void vt_build_16color_palette(void)
         for (int i = 0; i < VT_PALETTE_SIZE / 4; i++) vt_pal_built[i] = src[i];
     }
     vt_pal_built_2010 = vt_reg_2010 | 0x100;
+    {   /* s.105: what this build left in the GBA palette, for vt_pal_unchanged */
+        const volatile u32 *bg = (const volatile u32 *)0x05000000, *ob = (const volatile u32 *)0x05000200;
+        for (int i = 0; i < 32; i++) { vt_pal_out[i] = bg[i]; vt_pal_out[32 + i] = ob[i]; }
+        vt_pal_out_key = vt_pal_key();
+    }
 }
 
 // Deferred heavy 4bpp assembly.  Call AT MOST ONCE PER FRAME (e.g. from the
@@ -1243,6 +1311,25 @@ static void vt_chr4_assemble(u32 pages)
     for (int p = 0; p < 8; p++) {
         if (!((pages >> p) & 1u)) { g += 2048; continue; }
         vt_chr4_built_src[p] = vt_chr_bank_byte_offset_n(vt_chr4_page_bank[p], 1);
+        {   /* s.105: a page this call already assembled from the same source
+             * (Football Training switches $2013 and $2014 to one bank) is
+             * copied, not decoded again: the decode depends on nothing else */
+            int q = 0;
+            while (q < p && !(((pages >> q) & 1u) && vt_chr4_built_src[q] == vt_chr4_built_src[p])) q++;
+            if (q < p) {
+                const u32 *s = (const u32 *)(vt_chr4_buf + (u32)q * 2048u);
+                u32 *d = (u32 *)g;
+                for (int i = 0; i < 512; i += 8) {
+                    const u32 a = s[i], b = s[i + 1], c = s[i + 2], e = s[i + 3];
+                    const u32 f = s[i + 4], h = s[i + 5], k = s[i + 6], l = s[i + 7];
+                    d[i] = a; d[i + 1] = b; d[i + 2] = c; d[i + 3] = e;
+                    d[i + 4] = f; d[i + 5] = h; d[i + 6] = k; d[i + 7] = l;
+                }
+                vt_chr4_sigoff[p] = vt_chr4_sigoff[q];
+                g += 2048;
+                continue;
+            }
+        }
         u32 src_base = (vt_chr4_built_src[p] >> 10) * 2048u;
         u16 sig = 0xFFFF;
         u16 widx = 0;
@@ -1386,6 +1473,24 @@ static void vt_chr4_copy_to_vram_all(void)
     }
 }
 
+/* s.105: the pages in `pages` to VRAM, whatever their probes say (after a
+ * build of those pages; vt_chr4_copy_to_vram then checks the rest). */
+__attribute__((target("arm"), noinline))
+static void vt_chr4_copy_pages(u32 pages)
+{
+    if (vt_bkexten_live) return;
+    const u32 skip = (u32)vt_blk_lent - 1u;   /* a half lent to split slot 2 */
+    for (u32 p = 0; p < 8; p++) {
+        if (!((pages >> p) & 1u) || (p >> 2) == skip) continue;
+        const u32 *s = (const u32 *)(vt_chr4_buf + p * 2048u);
+        u32 *d = (u32 *)(0x06000000u + p * 2048u + ((p >= 4) ? 0x2000u : 0u));
+        for (int i = 0; i < 512; i += 4) {
+            const u32 a = s[i], b = s[i + 1], c = s[i + 2], e = s[i + 3];
+            d[i] = a; d[i + 1] = b; d[i + 2] = c; d[i + 3] = e;
+        }
+    }
+}
+
 // (private stack buffer removed -- no longer used; the fast assembler fits the
 // IRQ time budget so no stack switch is needed.)
 
@@ -1441,6 +1546,13 @@ __attribute__((target("arm"), noinline))
  * 16KB of OBJ VRAM: vt_render_run's 4bpp copies (BG, and OBJ 0x06014000+)
  * stay on, where any other redirect turns them off */
 EWRAM_BSS u8 vt_spr_p4_live;
+/* s.105: vt_render_run's conditions for its 4bpp copies, but for the half
+ * lent to split slot 2 */
+static int vt_render_owns(void)
+{
+    if (!vt_active || ewram_owner_is_sram || vt_bkexten_live || vt369_enh) return 0;
+    return (vt_reg_2010 & 0x04) && !(vt_spr16_active && !vt_spr_p4_live);
+}
 int vt_render_run(u32 run)
 {
     u32 t = run & 0xFFFFu;
@@ -1552,8 +1664,16 @@ static void vt_chr4_rebuild_rest(void)
     // overwrites ours after the first frame (-> screen reverts to backdrop).
     if (vt_chr4_dirty) {
         vt_chr4_dirty = 0;
-        vt_chr4_assemble(vt_chr4_stale());   /* s.99g: the pages whose source changed */
-        vt_chr4_copy_to_vram_all();   // everything changed: unconditional
+        const u32 pages = vt_chr4_stale();
+        vt_chr4_assemble(pages);      /* s.99g: the pages whose source changed */
+        /* s.105: while vt_render_run owns the tile writes (as at the flush
+         * that marked only the changed pages), the rebuilt pages go to VRAM
+         * and the rest only where stomped, as in a frame without a build */
+        if (pages != 0xFFu && vt_chr_applied_owned && vt_render_owns()) {
+            vt_chr4_copy_pages(pages);
+            vt_chr4_copy_to_vram();
+        } else
+            vt_chr4_copy_to_vram_all();   // everything changed: unconditional
     } else {
         vt_chr4_copy_to_vram();       // cheap: re-copy only stomped pages
     }
@@ -3394,6 +3514,7 @@ void vt_prg_obj_reset(void)
     vt_spr_mode_reset();           /* s.99: loadcart.c calls this for every cart */
     vt_chr4_built_ok = 0;          /* s.99g: the next build decodes every page */
     vt_chr_applied_mode = 0xFF;    /* s.99g: and the next flush copies every page */
+    vt_chr_applied_owned = 0;      /* s.105 */
 }
 
 #if VT_SPLIT_SLOTS
