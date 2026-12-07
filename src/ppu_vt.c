@@ -3859,8 +3859,36 @@ EWRAM_BSS u32 vt_bm_log_key[VT_MAXB];
 
 static const u8 *vt_bm_nt(u32 k) { return (const u8 *)vt_bk_consts[1] + k * 0x400u; }
 
+/* s.105: the last line scan's inputs and results (vt_bm_frame): a frame
+ * whose scroll and BG0CNT lines and bands equal them takes the results. */
+typedef struct { u8 l, nx, r, bi; } VtBmSeg;
+EWRAM_BSS static u32 vt_bm_sc_sb[240], vt_bm_sc_cnt[120], vt_bm_sc_bk[VT_MAXB];
+EWRAM_BSS static u8  vt_bm_sc_line[VT_MAXB], vt_bm_sc_rl[VT_BM_ROWS];
+EWRAM_BSS static VtBmSeg vt_bm_sc_seg[VT_BM_RT_MAX];
+EWRAM_BSS static u8  vt_bm_sc_ok, vt_bm_sc_n, vt_bm_sc_nrl, vt_bm_sc_nseg, vt_bm_sc_one;
+
+/* 1 when the n words at a equal those at b; else 0, and b holds a's words.
+ * It reads both line buffers every frame: ~25 cycles a word, which an ldm
+ * version in inline asm did not improve (EWRAM-bound). */
+__attribute__((target("arm"), noinline))
+static u32 vt_bm_same_copy(const u32 *a, u32 *b, u32 n)
+{
+    u32 i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        const u32 a0 = a[i], a1 = a[i + 1], a2 = a[i + 2], a3 = a[i + 3];
+        const u32 a4 = a[i + 4], a5 = a[i + 5], a6 = a[i + 6], a7 = a[i + 7];
+        if ((a0 ^ b[i]) | (a1 ^ b[i + 1]) | (a2 ^ b[i + 2]) | (a3 ^ b[i + 3]) |
+            (a4 ^ b[i + 4]) | (a5 ^ b[i + 5]) | (a6 ^ b[i + 6]) | (a7 ^ b[i + 7])) break;
+    }
+    for (; i < n && a[i] == b[i]; i++) ;
+    if (i == n) return 1;
+    for (; i < n; i++) b[i] = a[i];
+    return 0;
+}
+
 static void vt_bm_clear(void)
 {
+    vt_bm_sc_ok = 0;               /* s.105 */
     for (u32 r = 0; r < VT_BM_ROWS; r++) { vt_bm_rowbuf[r] = 0; vt_bm_rowok[r] = 0; vt_bm_rowsrc[r] = 0; }
     for (u32 b = 0; b < VT_BM_BUFS; b++) vt_bm_bufrow[b] = 0;
 }
@@ -4016,6 +4044,33 @@ static u32 vt_bm_cmp8(const u32 *a, const u32 *b)
     return m;
 }
 
+/* s.105: of the n rows in rl, those the rebuild loop of vt_bm_frame cannot
+ * skip, into out (count returned): a row with a buffer whose decode is not
+ * current, or whose name or attribute words differ from its copy.  One ARM
+ * pass with the arrays' bases in registers: the Thumb loop paid ~300 cycles
+ * a row in bookkeeping around vt_bm_cmp8, and most frames skip every row. */
+__attribute__((target("arm"), noinline))
+static u32 vt_bm_busy_rows(const u8 *rl, u32 n, u8 *out)
+{
+    const u8 *const nt0 = (const u8 *)vt_bk_consts[1];
+    u32 m = 0;
+    for (u32 i = 0; i < n; i++) {
+        const u32 r = rl[i];
+        if (!vt_bm_rowbuf[r]) continue;
+        if (vt_bm_rowok[r] && vt_bm_rowdec[r] == vt_bm_rowkey[r]) {
+            const u32 y = (r & 31u) >= VT_BM_SPARE0 ? vt_bm_rowsrc[r] - 1u : (r & 31u);
+            const u8 *nt = nt0 + (r >> 5) * 0x400u;
+            const u32 *a = (const u32 *)(nt + y * 32u), *b = vt_bm_rownt[r];
+            const u32 *at = (const u32 *)(nt + 0x3C0u + (y >> 2) * 8u), *ra = vt_bm_rowat[r];
+            if (!((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) |
+                  (a[4] ^ b[4]) | (a[5] ^ b[5]) | (a[6] ^ b[6]) | (a[7] ^ b[7]) |
+                  (at[0] ^ ra[0]) | (at[1] ^ ra[1]))) continue;
+        }
+        out[m++] = (u8)r;
+    }
+    return m;
+}
+
 /* One frame in band map mode: claim the rows each band shows, give each a
  * buffer, rebuild what changed, put every line on char base 2.  0 when
  * blocks 2/3 cannot be had (no PRG twin): the slots carry on. */
@@ -4059,11 +4114,31 @@ static int vt_bm_frame(u16 *buf, int n, int half)
     u8 rl[VT_BM_ROWS];             /* the rows on screen, in claim order */
     u32 nrl = 0;
     /* s.104: each run's lines, map row and band, for the spare rows below */
-    struct { u8 l, nx, r, bi; } seg[VT_BM_RT_MAX];
+    VtBmSeg seg[VT_BM_RT_MAX];
     u32 nseg = 0;
-    /* one: every line has the same BG0CNT (still screens), checked two lines a word */
     const u32 cnt0 = buf[0];
-    const u32 one = !((u32)buf & 3u) && vt_bm_same((const u32 *)buf, 120, cnt0 | cnt0 << 16) == 120;
+    u32 one;
+    /* s.105: the scan below is a function of the scroll and BG0CNT lines and
+     * the bands alone (votes start afresh each frame, by the stamp): when all
+     * equal the last scan's, take its rows and runs, and stamp the rows as
+     * its votes did.  The compare copies the inputs over on a difference. */
+    u32 hit = vt_bm_sc_ok && !((u32)buf & 3u) && vt_bm_sc_n == (u8)n;
+    for (int i = 0; i < n; i++) {
+        const u8 ln = (u8)(vt_band[i].line < 255 ? vt_band[i].line : 255);
+        if (vt_bm_sc_line[i] != ln || vt_bm_sc_bk[i] != bk[i]) { hit = 0; vt_bm_sc_line[i] = ln; vt_bm_sc_bk[i] = bk[i]; }
+    }
+    vt_bm_sc_n = (u8)n;
+    if (!((u32)buf & 3u)) {
+        if (!vt_bm_same_copy((const u32 *)buf, vt_bm_sc_cnt, 120)) hit = 0;
+        if (!vt_bm_same_copy(sb, vt_bm_sc_sb, 240)) hit = 0;
+    }
+    if (hit) {
+        nrl = vt_bm_sc_nrl; nseg = vt_bm_sc_nseg; one = vt_bm_sc_one;
+        for (u32 i = 0; i < nrl; i++) { rl[i] = vt_bm_sc_rl[i]; vt_bm_rowstamp[rl[i]] = st; }
+        for (u32 i = 0; i < nseg; i++) seg[i] = vt_bm_sc_seg[i];
+    } else {
+    /* one: every line has the same BG0CNT (still screens), checked two lines a word */
+    one = !((u32)buf & 3u) && vt_bm_same((const u32 *)buf, 120, cnt0 | cnt0 << 16) == 120;
     int bi = 0;
     for (u32 l = 0; l < 240; ) {
         while (bi + 1 < n && vt_band[bi + 1].line <= l) bi++;
@@ -4096,6 +4171,11 @@ static int vt_bm_frame(u16 *buf, int n, int half)
             }
             l = nx;
         }
+    }
+    vt_bm_sc_ok = !((u32)buf & 3u);  /* s.105: this scan's results */
+    vt_bm_sc_nrl = (u8)nrl; vt_bm_sc_nseg = (u8)nseg; vt_bm_sc_one = (u8)one;
+    for (u32 i = 0; i < nrl; i++) vt_bm_sc_rl[i] = rl[i];
+    for (u32 i = 0; i < nseg; i++) vt_bm_sc_seg[i] = seg[i];
     }
     /* s.104: a run whose band lost its row's vote takes a spare row (30 or
      * 31 of the row's block) for its (row, banks) pair, two pairs a frame.
@@ -4151,8 +4231,10 @@ static int vt_bm_frame(u16 *buf, int n, int half)
      * Compared every frame: Let's Count rewrites ~4000 nametable bytes a
      * frame, so marking writeBG's writes (as VT369 enhanced mode does) cost
      * 42K cycles a frame and still marked nearly every row. */
-    for (u32 i = 0; i < nrl; i++) {
-        const u32 r = rl[i];
+    u8 busy[VT_BM_ROWS];           /* s.105: the rows the pass below cannot skip */
+    const u32 nbusy = vt_bm_busy_rows(rl, nrl, busy);
+    for (u32 i = 0; i < nbusy; i++) {
+        const u32 r = busy[i];
         if (!vt_bm_rowbuf[r]) continue;
         const u32 y = (r & 31u) >= VT_BM_SPARE0 ? vt_bm_rowsrc[r] - 1u : (r & 31u);
         const u32 key = vt_bm_rowkey[r], k = r >> 5;
@@ -4204,7 +4286,8 @@ static int vt_bm_frame(u16 *buf, int n, int half)
     if (one) {                     /* every line alike: tag one value, store it 240 times */
         const u32 o = (cnt0 & 0x40u) ? (cnt0 >> 4) & 3u : (cnt0 >> 2) & 3u;
         const u32 t = (cnt0 & ~0x007Cu) | (o << 4) | 0x48u;
-        if (((u32)buf & 3u) == 0) memset32(buf, t | t << 16, 240 * 2);
+        if (t == cnt0) ;           /* s.105: every line already holds it */
+        else if (((u32)buf & 3u) == 0) memset32(buf, t | t << 16, 240 * 2);
         else for (u32 l = 0; l < 240; l++) buf[l] = (u16)t;
     } else
         vt_lines_tag(buf, 0, 240, 2);
