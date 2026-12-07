@@ -261,7 +261,7 @@ EWRAM_BSS static struct {
     u32 ft, acc;
 } tk;
 
-static inline void tk_status(void)
+static inline __attribute__((always_inline)) void tk_status(void)   /* s.105: inline */
 {
     vt_tk_4017 = (u8)((tk.ready ? 0x10 : 0) | (tk.clock ? 0 : 0x08));
 }

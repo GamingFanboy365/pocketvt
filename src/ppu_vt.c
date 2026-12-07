@@ -655,6 +655,10 @@ static u8 vt_chr_sync_pending = 0;
  * numbers kept the old window) */
 static u32 vt_chr_applied[8] = {0xFFFFFFFFu,0,0,0,0,0,0,0};
 static u8  vt_chr_applied_mode = 0xFF;
+/* s.105: the last flush ran while vt_render_run owned the BG and OBJ tile
+ * writes (vt_render_owns); 0 makes the next flush copy and mark every page */
+EWRAM_BSS u8 vt_chr_applied_owned;
+static int vt_render_owns(void);
 
 void vt_chr_sync_from_prg(void)
 {
@@ -745,13 +749,25 @@ static void vt_chr_sync_flush(void)
     page_bank[6] =  R[2];                   // $2014
     page_bank[7] =  R[3];                   // $2015
 
+    /* s.105: chg = the 1K pages whose bank changed.  While vt_render_run
+     * owns the tile writes (16-colour sprites, no BKEXTEN; vt_render_owns),
+     * at this flush and the last, only those pages are copied and marked:
+     * the others' 2bpp window, 4bpp buffer and VRAM tiles still hold their
+     * banks' content, and no 2bpp render can have written them (a render it
+     * declines marks its pages for vt_chr4_copy_to_vram, s.97).  Football
+     * Training animates its sprites by switching two of the eight pages:
+     * each switch re-rendered all 512 tiles to BG and OBJ (~105K cycles). */
+    u32 chg = 0;
+    const int owned = four_bpp && vt_render_owns();
     {   /* No-op skip: redundant banking rewrites are the common case during
            the transition storm; identical effective banks = nothing to do. */
-        int same = (vt_chr_applied_mode == (u8)four_bpp);
-        for (int p = 0; same && p < 8; p++) if (vt_chr_applied[p] != page_bank[p]) same = 0;
-        if (same) return;
+        const int same_mode = (vt_chr_applied_mode == (u8)four_bpp);
+        for (int p = 0; p < 8; p++) if (vt_chr_applied[p] != page_bank[p]) chg |= 1u << p;
+        if (same_mode && !chg) return;
+        if (!same_mode || !owned || !vt_chr_applied_owned) chg = 0xFF;
         for (int p = 0; p < 8; p++) vt_chr_applied[p] = page_bank[p];
         vt_chr_applied_mode = (u8)four_bpp;
+        vt_chr_applied_owned = (u8)owned;
     }
 
     // rommask is the PRG-ROM address mask (= romsize-1), guaranteed power-of-2
@@ -781,6 +797,7 @@ static void vt_chr_sync_flush(void)
         // vt_chr4_rebuild_if_dirty() do it at most once per frame (Piece 2
         // will call that from the frame/vblank hook and display the result).
         for (int p = 0; p < 8; p++) {
+            if (!((chg >> p) & 1u)) continue;          /* s.105 */
             u32 phys_1k = vt_chr_bank_byte_offset(page_bank[p]) >> 10;
             u32 src_off = (phys_1k * 2048u) & mask;
             u8 *src = cbase + src_off;
@@ -814,6 +831,14 @@ static void vt_chr_sync_flush(void)
     // only the rebuilt 4bpp pages to VRAM: Aero Gyrodine then showed 2bpp
     // renders of some tiles, which pages depending on the code's timing.
     // Everything as before; guide s.99g.)
+    if (chg != 0xFF) {             /* s.105: the changed pages' tiles only */
+        for (int p = 0; p < 8; p++) {
+            if (!((chg >> p) & 1u)) continue;
+            for (int i = 0; i < 64; i++) dirty_tiles[p * 64 + i] = 0xFF;
+            for (int i = 0; i < 4; i++) dirty_rows[p * 4 + i] = 0xFF;
+        }
+        return;
+    }
     for (int i = 0; i < 512; i++) dirty_tiles[i] = 0xFF;
     for (int i = 0; i <  32; i++) dirty_rows[i]  = 0xFF;
 }
@@ -996,10 +1021,46 @@ static int vt_pal_same(void)
     for (int i = 0; i < VT_PALETTE_SIZE / 4; i++) if (vt_pal_built[i] != src[i]) return 0;
     return 1;
 }
+/* s.105: what the last build wrote to GBA palette RAM (BG 0-63, OBJ 0-63)
+ * and the cart-fixed inputs it does not keep in vt_pal_built_2010. */
+EWRAM_BSS static u32 vt_pal_out[64];
+EWRAM_BSS static u32 vt_pal_out_key;
+static u32 vt_pal_key(void)
+{
+    return (u32)vt_dac_variant | (u32)vt_console << 8 | (u32)vt_active << 16 | 0x01000000u;
+}
+/* s.105: the build is a pure function of $2010, palette RAM bytes 0-255
+ * (indices up to $7F, | $80 for COLCOMP) and the cart's DAC and console.
+ * With those unchanged, and the GBA palette entries it writes still holding
+ * what it wrote, a build would store the same values: skip it.  The palette
+ * RAM compare keeps the "repair" role of s21b48's warning below (run_palette,
+ * menus or anything else that wrote these entries makes it rebuild). */
+__attribute__((target("arm"), noinline))
+static int vt_pal_unchanged(void)
+{
+    if (vt_pal_built_2010 != (vt_reg_2010 | 0x100) || vt_pal_out_key != vt_pal_key()) return 0;
+    const u32 *src = (const u32 *)vt_palette_ram;
+    for (int i = 0; i < 64; i += 4)
+        if ((vt_pal_built[i] ^ src[i]) | (vt_pal_built[i + 1] ^ src[i + 1]) |
+            (vt_pal_built[i + 2] ^ src[i + 2]) | (vt_pal_built[i + 3] ^ src[i + 3])) return 0;
+    const volatile u32 *bg = (const volatile u32 *)0x05000000, *ob = (const volatile u32 *)0x05000200;
+    const u32 do_bg = (vt_reg_2010 & 0x02) != 0;
+    for (int i = 0; i < 32; i += 4) {
+        if (do_bg && ((bg[i] ^ vt_pal_out[i]) | (bg[i + 1] ^ vt_pal_out[i + 1]) |
+                      (bg[i + 2] ^ vt_pal_out[i + 2]) | (bg[i + 3] ^ vt_pal_out[i + 3]))) return 0;
+        if ((ob[i] ^ vt_pal_out[32 + i]) | (ob[i + 1] ^ vt_pal_out[33 + i]) |
+            (ob[i + 2] ^ vt_pal_out[34 + i]) | (ob[i + 3] ^ vt_pal_out[35 + i])) return 0;
+    }
+    return 1;
+}
+
 static void vt_build_16color_palette(void)
 {
     // Only meaningful in 16-colour mode with COLCOMP=0.
     if (!(vt_reg_2010 & 0x06)) return;   // neither plane 16-colour
+#ifndef VALUE_SENTINEL
+    if (vt_pal_unchanged()) return;      /* s.105 */
+#endif
     // s21b59: COLCOMP (12-bit colour) is handled HERE too now -- it used to
     // bail, which left pixel values 4-15 pointing at palette entries nobody
     // filled, so 16-colour COLCOMP games (Aero Gyrodine, Hex City X:
@@ -1070,7 +1131,9 @@ static void vt_build_16color_palette(void)
      * Other code (run_palette, the legacy sprite path) also writes GBA
      * palette RAM, so this rebuild is partly a REPAIR of those writes, not
      * just a projection of vt_palette_ram.  It is NOT a pure function of its
-     * inputs and must run every frame.
+     * inputs and must run every frame.  (s.105: vt_pal_unchanged skips it
+     * only when the GBA palette entries it writes still hold its last
+     * output, which keeps the repair.)
      *
      * EWRAM_BSS on the statics is mandatory: IWRAM has ~508 free bytes
      * between .bss and the usr stack (guide section 4), and putting these in
@@ -1150,6 +1213,11 @@ static void vt_build_16color_palette(void)
         for (int i = 0; i < VT_PALETTE_SIZE / 4; i++) vt_pal_built[i] = src[i];
     }
     vt_pal_built_2010 = vt_reg_2010 | 0x100;
+    {   /* s.105: what this build left in the GBA palette, for vt_pal_unchanged */
+        const volatile u32 *bg = (const volatile u32 *)0x05000000, *ob = (const volatile u32 *)0x05000200;
+        for (int i = 0; i < 32; i++) { vt_pal_out[i] = bg[i]; vt_pal_out[32 + i] = ob[i]; }
+        vt_pal_out_key = vt_pal_key();
+    }
 }
 
 // Deferred heavy 4bpp assembly.  Call AT MOST ONCE PER FRAME (e.g. from the
@@ -1225,6 +1293,38 @@ static u32 vt_chr4_stale(void)
     return m;
 }
 
+/* s.105: one 2K page of 8-bit-bus 4bpp tiles (64 tiles from cart ROM at
+ * src, word aligned) as GBA 4bpp rows, by bit-matrix merges in registers
+ * instead of 32 vt_spread loads a tile: each half tile's four plane words
+ * (one byte a row) are merged at 1, 2 and 4 bits into the GBA nibble order
+ * (pixel 0 = bit 7 of a plane byte), then transposed at 8 and 16 bits from
+ * plane words to row words.  Output equal to the vt_spread rows below
+ * (host-checked on 10^6 random tiles); about half the cycles from cart ROM.
+ * The masks are pinned to registers so the tile loop never spills. */
+__attribute__((target("arm"), noinline))
+static void vt_c2p_page8(const u8 *cbase, u32 src, u32 mask, u32 *gw)
+{
+    u32 m1 = 0x55555555u, m2 = 0x33333333u, m4 = 0x0F0F0F0Fu, m8 = 0x00FF00FFu;
+    __asm__("" : "+r"(m1), "+r"(m2), "+r"(m4), "+r"(m8));
+    for (u32 *end = gw + 64 * 8; gw != end; src += 32) {
+        const u32 *w = (const u32 *)(cbase + (src & mask));
+        for (u32 hh = 0; hh < 2; hh++, gw += 4) {
+            u32 A = w[hh], C = w[hh + 2], E = w[hh + 4], H = w[hh + 6], x;
+            x = ((A >> 1) ^ C) & m1; C ^= x; A ^= x << 1;
+            x = ((E >> 1) ^ H) & m1; H ^= x; E ^= x << 1;
+            x = ((A >> 2) ^ E) & m2; E ^= x; A ^= x << 2;
+            x = ((C >> 2) ^ H) & m2; H ^= x; C ^= x << 2;
+            x = ((H >> 4) ^ E) & m4; E ^= x; H ^= x << 4;
+            x = ((C >> 4) ^ A) & m4; A ^= x; C ^= x << 4;
+            x = ((E >> 8) ^ A) & m8; A ^= x; E ^= x << 8;
+            x = ((H >> 8) ^ C) & m8; C ^= x; H ^= x << 8;
+            x = (H ^ (E >> 16)) << 16; H ^= x >> 16; E ^= x;
+            x = (C ^ (A >> 16)) << 16; C ^= x >> 16; A ^= x;
+            gw[0] = E; gw[1] = A; gw[2] = H; gw[3] = C;
+        }
+    }
+}
+
 // Tight, fast 4bpp tile assembler using the spread table.  s.99g: the pages
 // in `pages` only (bit p = 2K page p).
 __attribute__((target("arm"), noinline))
@@ -1243,6 +1343,25 @@ static void vt_chr4_assemble(u32 pages)
     for (int p = 0; p < 8; p++) {
         if (!((pages >> p) & 1u)) { g += 2048; continue; }
         vt_chr4_built_src[p] = vt_chr_bank_byte_offset_n(vt_chr4_page_bank[p], 1);
+        {   /* s.105: a page this call already assembled from the same source
+             * (Football Training switches $2013 and $2014 to one bank) is
+             * copied, not decoded again: the decode depends on nothing else */
+            int q = 0;
+            while (q < p && !(((pages >> q) & 1u) && vt_chr4_built_src[q] == vt_chr4_built_src[p])) q++;
+            if (q < p) {
+                const u32 *s = (const u32 *)(vt_chr4_buf + (u32)q * 2048u);
+                u32 *d = (u32 *)g;
+                for (int i = 0; i < 512; i += 8) {
+                    const u32 a = s[i], b = s[i + 1], c = s[i + 2], e = s[i + 3];
+                    const u32 f = s[i + 4], h = s[i + 5], k = s[i + 6], l = s[i + 7];
+                    d[i] = a; d[i + 1] = b; d[i + 2] = c; d[i + 3] = e;
+                    d[i + 4] = f; d[i + 5] = h; d[i + 6] = k; d[i + 7] = l;
+                }
+                vt_chr4_sigoff[p] = vt_chr4_sigoff[q];
+                g += 2048;
+                continue;
+            }
+        }
         u32 src_base = (vt_chr4_built_src[p] >> 10) * 2048u;
         u16 sig = 0xFFFF;
         u16 widx = 0;
@@ -1252,6 +1371,14 @@ static void vt_chr4_assemble(u32 pages)
              * which read 32 bytes a tile one at a time (~2K cycles a tile).
              * Not under BKEXTEN: see vt_bk_late. */
             u32 *gw = (u32 *)g;
+            if (!wide16) {             /* s.105 */
+                vt_c2p_page8(cbase, src_base, mask, gw);
+                for (u32 i = 0; i < 512; i++)
+                    if (gw[i] & 0xCCCCCCCCu) { sig = (u16)i; break; }
+                g += 2048;
+                vt_chr4_sigoff[p] = sig;
+                continue;
+            }
             for (int t = 0; t < 64; t++, src_base += 32, gw += 8) {
                 const u32 *w = (const u32 *)(cbase + (src_base & mask));
                 u32 a = w[0], b = w[1], c = w[2], d = w[3], e = w[4], f = w[5], h = w[6], k = w[7];
@@ -1386,6 +1513,24 @@ static void vt_chr4_copy_to_vram_all(void)
     }
 }
 
+/* s.105: the pages in `pages` to VRAM, whatever their probes say (after a
+ * build of those pages; vt_chr4_copy_to_vram then checks the rest). */
+__attribute__((target("arm"), noinline))
+static void vt_chr4_copy_pages(u32 pages)
+{
+    if (vt_bkexten_live) return;
+    const u32 skip = (u32)vt_blk_lent - 1u;   /* a half lent to split slot 2 */
+    for (u32 p = 0; p < 8; p++) {
+        if (!((pages >> p) & 1u) || (p >> 2) == skip) continue;
+        const u32 *s = (const u32 *)(vt_chr4_buf + p * 2048u);
+        u32 *d = (u32 *)(0x06000000u + p * 2048u + ((p >= 4) ? 0x2000u : 0u));
+        for (int i = 0; i < 512; i += 4) {
+            const u32 a = s[i], b = s[i + 1], c = s[i + 2], e = s[i + 3];
+            d[i] = a; d[i + 1] = b; d[i + 2] = c; d[i + 3] = e;
+        }
+    }
+}
+
 // (private stack buffer removed -- no longer used; the fast assembler fits the
 // IRQ time budget so no stack switch is needed.)
 
@@ -1441,6 +1586,13 @@ __attribute__((target("arm"), noinline))
  * 16KB of OBJ VRAM: vt_render_run's 4bpp copies (BG, and OBJ 0x06014000+)
  * stay on, where any other redirect turns them off */
 EWRAM_BSS u8 vt_spr_p4_live;
+/* s.105: vt_render_run's conditions for its 4bpp copies, but for the half
+ * lent to split slot 2 */
+static int vt_render_owns(void)
+{
+    if (!vt_active || ewram_owner_is_sram || vt_bkexten_live || vt369_enh) return 0;
+    return (vt_reg_2010 & 0x04) && !(vt_spr16_active && !vt_spr_p4_live);
+}
 int vt_render_run(u32 run)
 {
     u32 t = run & 0xFFFFu;
@@ -1552,8 +1704,16 @@ static void vt_chr4_rebuild_rest(void)
     // overwrites ours after the first frame (-> screen reverts to backdrop).
     if (vt_chr4_dirty) {
         vt_chr4_dirty = 0;
-        vt_chr4_assemble(vt_chr4_stale());   /* s.99g: the pages whose source changed */
-        vt_chr4_copy_to_vram_all();   // everything changed: unconditional
+        const u32 pages = vt_chr4_stale();
+        vt_chr4_assemble(pages);      /* s.99g: the pages whose source changed */
+        /* s.105: while vt_render_run owns the tile writes (as at the flush
+         * that marked only the changed pages), the rebuilt pages go to VRAM
+         * and the rest only where stomped, as in a frame without a build */
+        if (pages != 0xFFu && vt_chr_applied_owned && vt_render_owns()) {
+            vt_chr4_copy_pages(pages);
+            vt_chr4_copy_to_vram();
+        } else
+            vt_chr4_copy_to_vram_all();   // everything changed: unconditional
     } else {
         vt_chr4_copy_to_vram();       // cheap: re-copy only stomped pages
     }
@@ -3399,6 +3559,7 @@ void vt_prg_obj_reset(void)
     vt_spr_mode_reset();           /* s.99: loadcart.c calls this for every cart */
     vt_chr4_built_ok = 0;          /* s.99g: the next build decodes every page */
     vt_chr_applied_mode = 0xFF;    /* s.99g: and the next flush copies every page */
+    vt_chr_applied_owned = 0;      /* s.105 */
 }
 
 #if VT_SPLIT_SLOTS
@@ -3703,8 +3864,36 @@ EWRAM_BSS u32 vt_bm_log_key[VT_MAXB];
 
 static const u8 *vt_bm_nt(u32 k) { return (const u8 *)vt_bk_consts[1] + k * 0x400u; }
 
+/* s.105: the last line scan's inputs and results (vt_bm_frame): a frame
+ * whose scroll and BG0CNT lines and bands equal them takes the results. */
+typedef struct { u8 l, nx, r, bi; } VtBmSeg;
+EWRAM_BSS static u32 vt_bm_sc_sb[240], vt_bm_sc_cnt[120], vt_bm_sc_bk[VT_MAXB];
+EWRAM_BSS static u8  vt_bm_sc_line[VT_MAXB], vt_bm_sc_rl[VT_BM_ROWS];
+EWRAM_BSS static VtBmSeg vt_bm_sc_seg[VT_BM_RT_MAX];
+EWRAM_BSS static u8  vt_bm_sc_ok, vt_bm_sc_n, vt_bm_sc_nrl, vt_bm_sc_nseg, vt_bm_sc_one;
+
+/* 1 when the n words at a equal those at b; else 0, and b holds a's words.
+ * It reads both line buffers every frame: ~25 cycles a word, which an ldm
+ * version in inline asm did not improve (EWRAM-bound). */
+__attribute__((target("arm"), noinline))
+static u32 vt_bm_same_copy(const u32 *a, u32 *b, u32 n)
+{
+    u32 i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        const u32 a0 = a[i], a1 = a[i + 1], a2 = a[i + 2], a3 = a[i + 3];
+        const u32 a4 = a[i + 4], a5 = a[i + 5], a6 = a[i + 6], a7 = a[i + 7];
+        if ((a0 ^ b[i]) | (a1 ^ b[i + 1]) | (a2 ^ b[i + 2]) | (a3 ^ b[i + 3]) |
+            (a4 ^ b[i + 4]) | (a5 ^ b[i + 5]) | (a6 ^ b[i + 6]) | (a7 ^ b[i + 7])) break;
+    }
+    for (; i < n && a[i] == b[i]; i++) ;
+    if (i == n) return 1;
+    for (; i < n; i++) b[i] = a[i];
+    return 0;
+}
+
 static void vt_bm_clear(void)
 {
+    vt_bm_sc_ok = 0;               /* s.105 */
     for (u32 r = 0; r < VT_BM_ROWS; r++) { vt_bm_rowbuf[r] = 0; vt_bm_rowok[r] = 0; vt_bm_rowsrc[r] = 0; }
     for (u32 b = 0; b < VT_BM_BUFS; b++) vt_bm_bufrow[b] = 0;
 }
@@ -3730,6 +3919,39 @@ static void vt_bm_rt_restore(u32 *sb)
  * key (one byte per 64-tile page), as vt_chr4/2_assemble_page_vram decode a
  * page.  Names and attributes come from nametable row srow (s.104: a spare
  * row's source; row itself otherwise). */
+/* s.105: the cells in mask of one map row (names nm) as 8-bit-bus 4bpp
+ * tiles from the four page sources src, by vt_c2p_page8's merges; the tile
+ * words come straight from cart ROM (cbase word aligned, (cm & 31) == 31 so
+ * a 32-aligned tile never wraps).  Output equal to vt_bm_row's spread loop. */
+__attribute__((target("arm"), noinline))
+static u32 vt_c2p_cells8(const u8 *cbase, u32 cm, const u32 *src, const u8 *nm, u32 mask, volatile u32 *dst)
+{
+    u32 m1 = 0x55555555u, m2 = 0x33333333u, m4 = 0x0F0F0F0Fu, m8 = 0x00FF00FFu;
+    __asm__("" : "+r"(m1), "+r"(m2), "+r"(m4), "+r"(m8));
+    u32 done = 0;
+    for (u32 c = 0; mask; c++, mask >>= 1, dst += 8) {
+        if (!(mask & 1u)) continue;
+        done++;
+        const u32 n = nm[c];
+        const u32 *w = (const u32 *)(cbase + ((src[n >> 6] + (n & 63u) * 32u) & cm));
+        for (u32 hh = 0; hh < 2; hh++) {
+            u32 A = w[hh], C = w[hh + 2], E = w[hh + 4], H = w[hh + 6], x;
+            x = ((A >> 1) ^ C) & m1; C ^= x; A ^= x << 1;
+            x = ((E >> 1) ^ H) & m1; H ^= x; E ^= x << 1;
+            x = ((A >> 2) ^ E) & m2; E ^= x; A ^= x << 2;
+            x = ((C >> 2) ^ H) & m2; H ^= x; C ^= x << 2;
+            x = ((H >> 4) ^ E) & m4; E ^= x; H ^= x << 4;
+            x = ((C >> 4) ^ A) & m4; A ^= x; C ^= x << 4;
+            x = ((E >> 8) ^ A) & m8; A ^= x; E ^= x << 8;
+            x = ((H >> 8) ^ C) & m8; C ^= x; H ^= x << 8;
+            x = (H ^ (E >> 16)) << 16; H ^= x >> 16; E ^= x;
+            x = (C ^ (A >> 16)) << 16; C ^= x >> 16; A ^= x;
+            dst[hh * 4] = E; dst[hh * 4 + 1] = A; dst[hh * 4 + 2] = H; dst[hh * 4 + 3] = C;
+        }
+    }
+    return done;
+}
+
 __attribute__((target("arm"), noinline))
 static void vt_bm_row(u32 k, u32 row, u32 srow, u32 key, u32 b, u32 mask)
 {
@@ -3751,6 +3973,11 @@ static void vt_bm_row(u32 k, u32 row, u32 srow, u32 key, u32 b, u32 mask)
         src[p] = bpp4 ? (vt_chr_bank_byte_offset_n(bank, 1) >> 10) * 2048u : vt_chr_bank_byte_offset(bank);
     }
     volatile u32 *dst = (volatile u32 *)(0x06008000u + b * 1024u);
+    if (bpp4 && !wide16 && !((u32)cbase & 3u) && (cm & 31u) == 31u) {   /* s.105 */
+        vt_bm_stat[2] += vt_c2p_cells8(cbase, cm, src, nt + srow * 32u, mask, dst);
+        vt_bm_stat[1]++;
+        return;
+    }
     for (u32 c = 0; c < 32; c++, dst += 8) {
         if (!(mask & (1u << c))) continue;
         const u32 n = nt[srow * 32u + c];
@@ -3860,6 +4087,33 @@ static u32 vt_bm_cmp8(const u32 *a, const u32 *b)
     return m;
 }
 
+/* s.105: of the n rows in rl, those the rebuild loop of vt_bm_frame cannot
+ * skip, into out (count returned): a row with a buffer whose decode is not
+ * current, or whose name or attribute words differ from its copy.  One ARM
+ * pass with the arrays' bases in registers: the Thumb loop paid ~300 cycles
+ * a row in bookkeeping around vt_bm_cmp8, and most frames skip every row. */
+__attribute__((target("arm"), noinline))
+static u32 vt_bm_busy_rows(const u8 *rl, u32 n, u8 *out)
+{
+    const u8 *const nt0 = (const u8 *)vt_bk_consts[1];
+    u32 m = 0;
+    for (u32 i = 0; i < n; i++) {
+        const u32 r = rl[i];
+        if (!vt_bm_rowbuf[r]) continue;
+        if (vt_bm_rowok[r] && vt_bm_rowdec[r] == vt_bm_rowkey[r]) {
+            const u32 y = (r & 31u) >= VT_BM_SPARE0 ? vt_bm_rowsrc[r] - 1u : (r & 31u);
+            const u8 *nt = nt0 + (r >> 5) * 0x400u;
+            const u32 *a = (const u32 *)(nt + y * 32u), *b = vt_bm_rownt[r];
+            const u32 *at = (const u32 *)(nt + 0x3C0u + (y >> 2) * 8u), *ra = vt_bm_rowat[r];
+            if (!((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) |
+                  (a[4] ^ b[4]) | (a[5] ^ b[5]) | (a[6] ^ b[6]) | (a[7] ^ b[7]) |
+                  (at[0] ^ ra[0]) | (at[1] ^ ra[1]))) continue;
+        }
+        out[m++] = (u8)r;
+    }
+    return m;
+}
+
 /* One frame in band map mode: claim the rows each band shows, give each a
  * buffer, rebuild what changed, put every line on char base 2.  0 when
  * blocks 2/3 cannot be had (no PRG twin): the slots carry on. */
@@ -3903,11 +4157,31 @@ static int vt_bm_frame(u16 *buf, int n, int half)
     u8 rl[VT_BM_ROWS];             /* the rows on screen, in claim order */
     u32 nrl = 0;
     /* s.104: each run's lines, map row and band, for the spare rows below */
-    struct { u8 l, nx, r, bi; } seg[VT_BM_RT_MAX];
+    VtBmSeg seg[VT_BM_RT_MAX];
     u32 nseg = 0;
-    /* one: every line has the same BG0CNT (still screens), checked two lines a word */
     const u32 cnt0 = buf[0];
-    const u32 one = !((u32)buf & 3u) && vt_bm_same((const u32 *)buf, 120, cnt0 | cnt0 << 16) == 120;
+    u32 one;
+    /* s.105: the scan below is a function of the scroll and BG0CNT lines and
+     * the bands alone (votes start afresh each frame, by the stamp): when all
+     * equal the last scan's, take its rows and runs, and stamp the rows as
+     * its votes did.  The compare copies the inputs over on a difference. */
+    u32 hit = vt_bm_sc_ok && !((u32)buf & 3u) && vt_bm_sc_n == (u8)n;
+    for (int i = 0; i < n; i++) {
+        const u8 ln = (u8)(vt_band[i].line < 255 ? vt_band[i].line : 255);
+        if (vt_bm_sc_line[i] != ln || vt_bm_sc_bk[i] != bk[i]) { hit = 0; vt_bm_sc_line[i] = ln; vt_bm_sc_bk[i] = bk[i]; }
+    }
+    vt_bm_sc_n = (u8)n;
+    if (!((u32)buf & 3u)) {
+        if (!vt_bm_same_copy((const u32 *)buf, vt_bm_sc_cnt, 120)) hit = 0;
+        if (!vt_bm_same_copy(sb, vt_bm_sc_sb, 240)) hit = 0;
+    }
+    if (hit) {
+        nrl = vt_bm_sc_nrl; nseg = vt_bm_sc_nseg; one = vt_bm_sc_one;
+        for (u32 i = 0; i < nrl; i++) { rl[i] = vt_bm_sc_rl[i]; vt_bm_rowstamp[rl[i]] = st; }
+        for (u32 i = 0; i < nseg; i++) seg[i] = vt_bm_sc_seg[i];
+    } else {
+    /* one: every line has the same BG0CNT (still screens), checked two lines a word */
+    one = !((u32)buf & 3u) && vt_bm_same((const u32 *)buf, 120, cnt0 | cnt0 << 16) == 120;
     int bi = 0;
     for (u32 l = 0; l < 240; ) {
         while (bi + 1 < n && vt_band[bi + 1].line <= l) bi++;
@@ -3940,6 +4214,11 @@ static int vt_bm_frame(u16 *buf, int n, int half)
             }
             l = nx;
         }
+    }
+    vt_bm_sc_ok = !((u32)buf & 3u);  /* s.105: this scan's results */
+    vt_bm_sc_nrl = (u8)nrl; vt_bm_sc_nseg = (u8)nseg; vt_bm_sc_one = (u8)one;
+    for (u32 i = 0; i < nrl; i++) vt_bm_sc_rl[i] = rl[i];
+    for (u32 i = 0; i < nseg; i++) vt_bm_sc_seg[i] = seg[i];
     }
     /* s.104: a run whose band lost its row's vote takes a spare row (30 or
      * 31 of the row's block) for its (row, banks) pair, two pairs a frame.
@@ -3995,8 +4274,10 @@ static int vt_bm_frame(u16 *buf, int n, int half)
      * Compared every frame: Let's Count rewrites ~4000 nametable bytes a
      * frame, so marking writeBG's writes (as VT369 enhanced mode does) cost
      * 42K cycles a frame and still marked nearly every row. */
-    for (u32 i = 0; i < nrl; i++) {
-        const u32 r = rl[i];
+    u8 busy[VT_BM_ROWS];           /* s.105: the rows the pass below cannot skip */
+    const u32 nbusy = vt_bm_busy_rows(rl, nrl, busy);
+    for (u32 i = 0; i < nbusy; i++) {
+        const u32 r = busy[i];
         if (!vt_bm_rowbuf[r]) continue;
         const u32 y = (r & 31u) >= VT_BM_SPARE0 ? vt_bm_rowsrc[r] - 1u : (r & 31u);
         const u32 key = vt_bm_rowkey[r], k = r >> 5;
@@ -4048,7 +4329,8 @@ static int vt_bm_frame(u16 *buf, int n, int half)
     if (one) {                     /* every line alike: tag one value, store it 240 times */
         const u32 o = (cnt0 & 0x40u) ? (cnt0 >> 4) & 3u : (cnt0 >> 2) & 3u;
         const u32 t = (cnt0 & ~0x007Cu) | (o << 4) | 0x48u;
-        if (((u32)buf & 3u) == 0) memset32(buf, t | t << 16, 240 * 2);
+        if (t == cnt0) ;           /* s.105: every line already holds it */
+        else if (((u32)buf & 3u) == 0) memset32(buf, t | t << 16, 240 * 2);
         else for (u32 l = 0; l < 240; l++) buf[l] = (u16)t;
     } else
         vt_lines_tag(buf, 0, 240, 2);
