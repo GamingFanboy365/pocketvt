@@ -484,13 +484,12 @@ read_vt4xxx:
 @ The read side is joy1_R (io.s) without the VS dip bits: no stack, no C.
 @ ============================================================================
 read_tk4xxx:
-    ldr     r1, =0x4017
-    cmp     r12, r1
+    eor     r1, r12, #0x4000         @ s.105: addresses by immediates, no
+    cmp     r1, #0x17                @ literal loads from cart ROM
     beq     1f
-    sub     r1, r1, #1               @ s.105: $4016 straight to the pad (as
-    cmp     r12, r1                  @ read_vt4xxx -> IO_R would; the games
-    ldreq   pc, =joy0_R              @ read it 16 times a pad poll)
-    b       read_vt4xxx
+    cmp     r1, #0x16                @ s.105: $4016 straight to the pad (as
+    ldreq   pc, =joy0_R              @ read_vt4xxx -> IO_R would; the games
+    b       read_vt4xxx              @ read it 16 times a pad poll)
 1:
     ldr_    r0, joy1serial
     mov     r1, r0, asr #1
@@ -504,14 +503,14 @@ read_tk4xxx:
     mov     pc, lr
 
 write_tk4xxx:
-    ldr     r1, =0x410F              @ ADPCM data nibble: the game streams it
-    cmp     r12, r1                  @ twice per byte, so skip vt_reg_write
+    eor     r1, r12, #0x4100         @ ADPCM data nibble: the game streams it
+    cmp     r1, #0x0F                @ twice per byte, so skip vt_reg_write
     andeq   r0, r0, #0x0F
     ldreq   r1, =vt_tk_data
     streqb  r0, [r1]
     moveq   pc, lr
-    ldr     r1, =0x4016
-    cmp     r12, r1
+    eor     r1, r12, #0x4000         @ s.105: immediates, not literal loads
+    cmp     r1, #0x16
     bne     write_vt4xxx
     @ s.105: bit 2 equal to the chip's clock (vt_tk_4017 bit 3 = NOT clock)
     @ is no edge, and vt_tk_write4016 would change nothing: the pads' strobe
