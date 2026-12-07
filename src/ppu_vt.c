@@ -3914,6 +3914,39 @@ static void vt_bm_rt_restore(u32 *sb)
  * key (one byte per 64-tile page), as vt_chr4/2_assemble_page_vram decode a
  * page.  Names and attributes come from nametable row srow (s.104: a spare
  * row's source; row itself otherwise). */
+/* s.105: the cells in mask of one map row (names nm) as 8-bit-bus 4bpp
+ * tiles from the four page sources src, by vt_c2p_page8's merges; the tile
+ * words come straight from cart ROM (cbase word aligned, (cm & 31) == 31 so
+ * a 32-aligned tile never wraps).  Output equal to vt_bm_row's spread loop. */
+__attribute__((target("arm"), noinline))
+static u32 vt_c2p_cells8(const u8 *cbase, u32 cm, const u32 *src, const u8 *nm, u32 mask, volatile u32 *dst)
+{
+    u32 m1 = 0x55555555u, m2 = 0x33333333u, m4 = 0x0F0F0F0Fu, m8 = 0x00FF00FFu;
+    __asm__("" : "+r"(m1), "+r"(m2), "+r"(m4), "+r"(m8));
+    u32 done = 0;
+    for (u32 c = 0; mask; c++, mask >>= 1, dst += 8) {
+        if (!(mask & 1u)) continue;
+        done++;
+        const u32 n = nm[c];
+        const u32 *w = (const u32 *)(cbase + ((src[n >> 6] + (n & 63u) * 32u) & cm));
+        for (u32 hh = 0; hh < 2; hh++) {
+            u32 A = w[hh], C = w[hh + 2], E = w[hh + 4], H = w[hh + 6], x;
+            x = ((A >> 1) ^ C) & m1; C ^= x; A ^= x << 1;
+            x = ((E >> 1) ^ H) & m1; H ^= x; E ^= x << 1;
+            x = ((A >> 2) ^ E) & m2; E ^= x; A ^= x << 2;
+            x = ((C >> 2) ^ H) & m2; H ^= x; C ^= x << 2;
+            x = ((H >> 4) ^ E) & m4; E ^= x; H ^= x << 4;
+            x = ((C >> 4) ^ A) & m4; A ^= x; C ^= x << 4;
+            x = ((E >> 8) ^ A) & m8; A ^= x; E ^= x << 8;
+            x = ((H >> 8) ^ C) & m8; C ^= x; H ^= x << 8;
+            x = (H ^ (E >> 16)) << 16; H ^= x >> 16; E ^= x;
+            x = (C ^ (A >> 16)) << 16; C ^= x >> 16; A ^= x;
+            dst[hh * 4] = E; dst[hh * 4 + 1] = A; dst[hh * 4 + 2] = H; dst[hh * 4 + 3] = C;
+        }
+    }
+    return done;
+}
+
 __attribute__((target("arm"), noinline))
 static void vt_bm_row(u32 k, u32 row, u32 srow, u32 key, u32 b, u32 mask)
 {
@@ -3935,6 +3968,11 @@ static void vt_bm_row(u32 k, u32 row, u32 srow, u32 key, u32 b, u32 mask)
         src[p] = bpp4 ? (vt_chr_bank_byte_offset_n(bank, 1) >> 10) * 2048u : vt_chr_bank_byte_offset(bank);
     }
     volatile u32 *dst = (volatile u32 *)(0x06008000u + b * 1024u);
+    if (bpp4 && !wide16 && !((u32)cbase & 3u) && (cm & 31u) == 31u) {   /* s.105 */
+        vt_bm_stat[2] += vt_c2p_cells8(cbase, cm, src, nt + srow * 32u, mask, dst);
+        vt_bm_stat[1]++;
+        return;
+    }
     for (u32 c = 0; c < 32; c++, dst += 8) {
         if (!(mask & (1u << c))) continue;
         const u32 n = nt[srow * 32u + c];
