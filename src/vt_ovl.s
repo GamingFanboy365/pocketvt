@@ -164,8 +164,8 @@ vto_jmp:
 	bne 2f
 1:
 #ifdef VT_NO_JMPSKIP
-	ldr pc,=_4C
-#endif
+	ldr pc,=_4C			@ s.106: the skip below is compiled out, so the blob still fits
+#else
 	ldrb r0,[m6502_pc]
 	ldrb r1,[m6502_pc,#1]
 	ldr_ r2,lastbank
@@ -188,6 +188,7 @@ vto_jmp:
 	mul r0,r2,r1
 	sub cycles,cycles,r0,lsl#CYC_SHIFT
 	ldr pc,=_4C
+#endif
 2:	ldrb r0,[r2,#0x22]		@ encryption_next
 	strb r0,[r2,#0x20]		@ -> encryption_active
 	mov r0,#0
