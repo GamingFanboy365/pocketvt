@@ -8051,8 +8051,112 @@ Speed Type (~0.8K a frame in the C) and Tent (never past the prefilter)
 reach vt_cpy_c. IWRAM `__bss_end__` stays 0x03007B48; Math Genius 256K's
 lowest user stack over 100M steps is 0x03007C08.
 
-Not verified: the devkitARM build (the overlay window size there, the
-veneer check is only in build_pvt.sh), and the state check on the carts
-outside the list above, in particular the BKEXTEN carts after the long_call
-change (they boot and run past NES 500 on build_pvt) and Speed Type, the
-one other cart whose loops run natively.
+Not verified when this was written: the devkitARM build (the overlay
+window size there, the veneer check is only in build_pvt.sh), and the state
+check on the carts outside the list above, in particular the BKEXTEN carts
+after the long_call change (they boot and run past NES 500 on build_pvt) and
+Speed Type, the one other cart whose loops run natively. 107e has the merged
+run on both toolchains: the devkitARM link fits (window 0x03006C78-
+0x030071D4) with no veneer inside the window on either toolchain, and every
+cart is state-checked there.
+
+### 106d. -DVT_NO_JMPSKIP and the full overlay
+
+With the blob filling the build_pvt window, -DVT_NO_JMPSKIP (s.97) no longer
+linked: its `ldr pc,=_4C` ahead of vto_jmp's skip added 4 bytes ("vt_ovl.s
+does not fit over the mapper IWRAM code"). The skip after it is dead code
+under that define, so it is now compiled out there (#else ... #endif) and
+the diagnostic blob is smaller than the shipping one. The shipping core is
+byte-identical. Any further IWRAM overlay code needs room found first.
+
+## 107. Football Training and Top Scorer VT03: the frame's fixed costs
+
+The user asked for bugs and speed to be looked for with subagents; s.105
+(the input latch), s.106 (Math Genius 256K) and this section are their three
+results, merged and checked here. This one took Football Training VT03 and
+VT369 (52-54 NES fps since s.100) and World Wide Top Scorer VT03 (s.104).
+107a-d are the changes, in the order they were made; 107e the results.
+
+Where the cycles went. cycprof over the regression's speed keys from NES
+900 to 1400 put Football Training VT03's named work at 282K GBA cycles a NES
+frame, over the 280K of a GBA frame: band map mode's frame end about 36K
+(vt_bm_frame 22.4K, vt_bm_same 9.4K, vt_bm_cmp8 4.7K), sprite bank switches
+about 45K on average (each re-decoded pages, $2013 and $2014 holding the same
+source twice, copied all 16K to VRAM and re-rendered all 512 tiles to BG and
+OBJ), vt_build_16color_palette 9.2K on the VT03 cart and 12.3K with vt369_col
+on the VT369, and mapper 419's TK-8007 handlers about 17K. Top Scorer VT03's
+title is already speed-hacked; its VT timer interrupts end the timeslice
+about 30 times a frame, and each time one turn of the loop (two pad reads
+through the mapper 419 handlers) runs again.
+
+### 107a. Bank switches touch the changed pages; the palette build is skipped when unchanged
+
+vt_chr_sync_flush now copies and marks dirty only the 1K pages whose bank
+changed, while vt_render_run owns the tile writes (vt_render_owns():
+16-colour sprites, no BKEXTEN, no SPEVA, not VT369 enhanced; it must hold at
+this flush and at the last one, or the whole set is redone as before). The
+4bpp rebuild then sends only the rebuilt pages to VRAM (vt_chr4_copy_pages)
+and probes the rest as in any other frame, and vt_chr4_assemble copies a
+page whose source equals one it already assembled in the same call instead
+of decoding it again. s.99g's attempt at fewer page copies put 2bpp tiles on
+Aero Gyrodine's HUD; here the condition is that nothing else writes 2bpp
+tiles while vt_render_owns() holds, and Aero Gyrodine and Hex City X never
+take the path. vt_build_16color_palette is skipped (vt_pal_unchanged) only
+when $2010, palette RAM bytes 0-255, the DAC/console key and every GBA
+palette entry it writes (vt_pal_out) still hold its last build: the last
+check keeps the repair behaviour the s21b48 comment there warns about, since
+other writers of GBA palette RAM then force a rebuild.
+
+### 107b. 8-bit-bus 4bpp pages by bit-matrix merges
+
+vt_c2p_page8 decodes an 8-bit-bus 4bpp page (64 tiles from cart ROM) with
+shift-and-mask merges of whole words in registers instead of a table load per
+byte. It was checked equal on a host against the old decode on 10^6 random
+tiles, and vt_chr4_buf is byte-equal to main's at 8 NES frames on 13 carts.
+The assembly goes from 10.3K to 5.4K cycles a page set.
+
+### 107c. Band map mode's frame end
+
+vt_bm_frame reuses the last line scan when the scroll lines, BG0CNT lines
+and bands are unchanged (vt_bm_same_copy, which keeps a copy of the inputs
+in EWRAM), vt_bm_busy_rows does the row-skip test for every row in one ARM
+pass, and an already-tagged `one` frame skips the fill. The row decode
+itself gets the merges of 107b (vt_c2p_cells8): VRAM $6000-$FFFF is
+byte-equal to main's at 9 frames on both Football Training carts, Let's
+Count, Speed Type, both Top Scorers and Table Soccer VT03, and the decode of
+a round change goes from 51.6K to 29.7K. The s.104e spare rows go through the
+same decode.
+
+### 107d. Mapper 419
+
+A $4016 write with no TK-8007 clock edge skips vt_tk_write4016 (a pad strobe
+only), read_tk4xxx sends $4016 straight to joy0_R (made global in io.s), the
+handlers' address tests use immediates instead of literal loads, and
+tk_status is always inlined (3.2K less on the title-to-game stretch).
+
+Tried and dropped: vt_bm_frame compiled as ARM (6K slower; it runs from
+cart ROM, where Thumb wins, as in s.99a), an inline-asm ldm compare (no
+gain: the compares are bound by EWRAM reads, ~25 cycles a word), a
+TK-aware idle-loop simulator (no effect), nametable dirty rows through the
+BG-cache ring (about 3.6K less, no fps change on Football Training VT369,
+not worth its risk), and copying the OBJ slots at the rebuild to avoid the
+mixed sprite frame after a bank switch (the reference window score did not
+improve).
+
+What is left in Football Training's play: vt_bm_busy_rows 11K and
+vt_bm_same_copy 9K (EWRAM-bound compares), scale75_even_loop 7.5K (the HBlank
+DMA set-up, left alone), the mapper 419 handlers about 13K, then the 6502
+core. The remaining dips are scene changes: band map row decodes (25-39K a
+frame) and the game streaming ADPCM to the TK-8007 (about 40K a frame of
+handler work). Football Training VT369 runs 60 in steady play; its dips are
+transitions and the sound HLE (vt369_adpcm3_run about 10K).
+
+Memory. IWRAM `__bss_end__` is unchanged. EWRAM `__end__` grows by 2180
+bytes (the line-scan copy and vt_pal_out): 0x02011C38 to 0x020124BC on the
+agent's build_pvt core, 0x020124D8 merged (build_pvt) and 0x020124E4
+(devkitARM). The heap end is about 0x0203A9EC on these carts, so the room
+after BUFFER3 for a state drops from 36260 to about 34096 bytes; a state was
+saved from the L+R menu on the merged core (Football Training VT03, gbaplay
+driving the menu: "Save state: <NEW>", 4544 bytes compressed, 24520 free),
+so state_buffers_fit still passes there.
+
