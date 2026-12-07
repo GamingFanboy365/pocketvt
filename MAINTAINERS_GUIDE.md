@@ -7813,3 +7813,131 @@ phase, and the Top Scorer state entries in carts.json. The smoke ROMs pass
 on both toolchains, the lint is clean, the 13 diagnostic defines build, and
 IWRAM `__bss_end__` stays 0x03007B48 on both (all new state is EWRAM_BSS).
 
+
+## 105. The two worst reference scores: an input-timing convention, not drift
+
+The s.104h regression had two outliers against Furbtendulator in the play
+reference session (Start at NES 100, 300 and 500, Right held from 600, A
+tapped every 50 frames), on main as on s.104: Add 'em Up 99.01% at NES 200
+but 84.8-85.8% at 450-1400, and Sky Fighter (VT369) 97-98% to NES 1000 but
+41.86% at 1400. Neither is a picture fault, and neither is the VT369 sound
+HLE drifting: both games saw the Start press one NES frame later than
+Furbtendulator did, because the two emulators read the pad at different
+points of a frame. No emulator code changed; the reference harness now
+latches input where PocketVT does.
+
+### 105a. Add 'em Up: a board seeded from a frame counter
+
+The puzzle board at NES 450 holds other numbers on the two emulators
+(cmp_t0450: every number tile red). NES RAM (furb_cli `--dump`, gbaplay
+FTDUMP) agrees through NES 300 apart from scratch bytes; PocketVT's dump at
+frametotal n+1 is Furbtendulator's frame n throughout (gbaplay dumps at the
+pre-render line, furb_cli at line 240). The board is drawn by $F5E5-$F632,
+which calls $E5A3: `LDY $23 / LDA $E5AD,Y / STA $24 / INC $23`. $23 is a
+counter the main loop bumps once a frame, so the board depends only on the
+frame in which the game sees Start. Furbtendulator stops counting at $24
+(frame 300); PocketVT one frame later, at $25, and every number differs.
+With Furbtendulator's Start moved to 301-305 the RAM agrees byte for byte
+afterwards (only the scratch byte $37 and $5A7 differ).
+
+### 105b. Why one frame: where each emulator hands input to the game
+
+PocketNES reads REG_KEYINPUT once a NES frame, on the pre-render line
+(timeout.s line0), and frametotal counts those lines; the harnesses press
+keys by frametotal. Furbtendulator's frame runs from line 240 to line 240
+(its --trace starts each frame at SL 240) and Controllers::UpdateInput
+copies the frame's pad into the controllers at line 241. A game that reads
+its pad in the vblank lines 241-260 therefore gets frame f's input on
+Furbtendulator and frame f-1's on PocketVT; a read in lines 0-239 gets frame
+f's on both. Add 'em Up reads $4016 at line 252 in its NMI. Sky Fighter's
+title NMI reads at line 252 too, while in play its NMI runs long and reads
+at line 9: there the plain input lines up, so neither a shift of the whole
+script nor PocketVT's line-0 timing alone explains every press.
+
+### 105c. Sky Fighter: the same, and no drift
+
+With the Start presses moved one frame later on Furbtendulator only (the
+play presses as they were), Sky Fighter's NES RAM matches PocketVT's (sound
+on, build_pvt) at every 20th frame from 500 to 1400, game over included,
+except objects updated by the NMI around the pre-render line, where the two
+dumps are taken at different points ($25C-$25E, $A04-$A14 one step apart).
+Moving all input one frame instead makes the player's shots one frame early
+from NES 1052 and a shot that hits at 1094 on Furbtendulator misses on
+PocketVT; with the original input the game differs from NES 110. At NES 1400
+Furbtendulator was back on the battleplane select screen (its pilot had died
+earlier), PocketVT at GAME OVER, and the window held only black frames.
+
+A -DVT369_SND_OFF build is no help here: without the sound CPU Sky Fighter
+is in another state from boot (RAM differs at NES 148), so its state check
+stays an old-against-new comparison.
+
+### 105d. furb_cli --input-latch, compare_furb --latch
+
+furb_cli takes `--input-latch prerender`: UpdateInput runs on the pre-render
+line (SLnum -1) instead of line 241, which is exactly PocketNES's point; the
+default (nmi) is unchanged and its frames are byte-identical to the old
+build's. compare_furb passes it by default (`--latch nmi` for the old
+numbers) and records the latch in report.json; with a furb_cli that predates
+the option (the prebuilt bin/furb_cli of the furbtendulator repository) it
+warns and keeps line 241, so rebuild with tools/furb_cli/build.py. The ref
+cache key includes the argument. selftest.py checks both latches with its
+NMI-reading ROM (A pressed from frame 10 shows in frame 10, or in frame 11
+with prerender). With the new latch, unchanged input and the same main core,
+Furbtendulator's RAM follows PocketVT's to NES 1400 on both carts.
+
+pvt_run also sets the keys again whenever frametotal moves inside a GBA
+frame (runLoop until the frame counter moves, instead of runFrame): a GBA
+frame that runs two or three NES frames after a slow one (VG Pocket at its
+game launch: NES 662 -> 665, 705 -> 707, 805 -> 807) gave all of them the
+first one's keys. No score in the sessions below changed with it.
+
+### 105e. Results
+
+compare_furb on the regression's two reference sessions, the same main core
+(build_pvt), furb_cli built from this tree: line 241 (the old numbers,
+identical to s.104h's ref_new) against the pre-render latch. Every cart and
+frame not listed is unchanged.
+
+| cart | session | line 241 | pre-render |
+|---|---|---|---|
+| Add 'em Up | play 200/450/700/1000/1400 | 99.01 85.82 84.82 85.74 85.80 | 99.01 99.83 99.59 99.59 99.59 |
+| Sky Fighter | play | 97.16 97.39 98.01 98.32 41.86 | 99.10 99.52 99.31 99.62 96.50 |
+| Sky Fighter | std 150/400/700 | 100.00 98.06 96.28 | 100.00 99.45 97.74 |
+| Sky Fighter VT09 | play | 99.45 99.39 99.07 99.07 99.07 | 99.45 99.39 99.31 99.31 99.31 |
+| Football Training VT369 | play | ... 99.27 98.65 | ... 99.27 99.64 |
+| Jewel Master VT369 | play | ... 99.86 98.40 | ... 99.86 99.86 |
+| Speed Type | play | ... 99.90 99.47 99.31 | ... 99.92 99.92 99.91 |
+| Soccer 2009 | play | 99.82 99.60 99.74 99.45 99.81 | 99.82 99.78 99.84 99.77 99.88 |
+| Soccer 2009 | std | ... 99.54 | ... 99.84 |
+| Star Ally UM6578 | play | ... 98.76 | ... 99.46 |
+| Star Ally VT03 | play | 99.04 97.78 99.18 99.02 98.44 | 99.04 98.18 98.75 99.17 99.72 |
+| Top Scorer VT369 | play | ... 97.11 | ... 97.68 |
+| Math Genius 512K | std | 98.84 100.00 98.84 | 98.84 100.00 100.00 |
+| Scramble | std / play | 98.92 at 700 / 99.41 at 450 | 99.14 / 99.33 |
+| Math Genius 512K | play | ... 98.98 98.86 98.88 | ... 98.93 98.02 98.37 |
+| Jumper | play | ... 98.42 99.91 | ... 99.93 99.41 |
+| Time Pilot | play | ... 98.99 97.83 | ... 98.25 97.74 |
+| Aero Gyrodine | play | ... 99.36 98.22 98.85 | ... 96.64 98.00 98.25 |
+| VG Pocket VT09 | play | ... 98.73 98.74 | ... 39.56 57.18 |
+
+The losses are games whose state already differs from Furbtendulator's for
+another reason, so which latch happens to pick the same path is luck:
+Aero Gyrodine counts $EA in the `INC $EA / LDA $2002 / BPL` wait at $C6EE
+from NES ~149 (Furbtendulator $1C, PocketVT $23 after it: seven 12-cycle
+turns, under a line of CPU/vblank timing; the same on a -DVT_NO_SPEEDHACK
+build), so its game after the Start at 500 differs either way. Time Pilot's
+RAM differs in 200+ bytes from NES 150 on with either latch. VG Pocket
+launches its game at NES ~740 with ~110 RAM bytes different on either latch
+(the s.97e launch race) and the game it starts reads the pad at line 257;
+with line 241 Furbtendulator happened to follow PocketVT two frames apart
+after the A at 800, with the pre-render latch it took another path. Jumper
+is a ref_drift_from cart (sound on). No emulator code changed, so the state
+and speed checks are unaffected; regress.py compares both cores against the
+same reference, so the change moves both columns alike.
+
+Open: PocketVT's own latch could move to line 241 (the read of REG_KEYINPUT
+in timeout.s line0 plus refreshNESjoypads, with the link-cable wait there).
+Games that read the pad in their NMI would answer a press one frame sooner,
+as on Furbtendulator and nearer the console's live reads; every cart's state
+check against an older core would then differ wherever input is pressed, so
+it waits for a decision.

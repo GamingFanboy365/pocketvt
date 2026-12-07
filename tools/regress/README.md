@@ -60,7 +60,11 @@ sentence in the guide section of the change that caused it.
 
 furb_cli comes from the GamingFanboy365/furbtendulator repository
 (`bin/furb_cli`) or from `python3 tools/furb_cli/build.py`; without it the
-ref check is skipped and the report says so. Docker is started if it is
+ref check is skipped and the report says so. The ref sessions run Furbtendulator with
+its pad latched on the pre-render line, as PocketVT reads the GBA keys
+(compare_furb `--latch`, s.105); the prebuilt binary predates that option, so
+compare_furb warns and falls back to line 241 with it: build furb_cli with
+tools/furb_cli/build.py for numbers comparable with the guide's from s.105 on. Docker is started if it is
 installed and not running.
 
 The runner was tested against three planted faults (s.98): a 3000-iteration

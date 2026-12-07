@@ -482,6 +482,8 @@ static void usage(void) {
 "run      --frames N  --dump F,F,..  --every K  --out PREFIX  --hashes  --info  --quiet  --verbose\n"
 "         --dump-palette FILE   (the active NES + VT03 colour tables, 0xRRGGBB)\n"
 "input    --input \"FRAMES:ACTION;...\" (repeatable)  --port 1|2 (default pad)\n"
+"         --input-latch nmi|prerender   (when a frame's input reaches the pads: Furbtendulator's\n"
+"                 line 241, default; or the pre-render line, where PocketVT latches the GBA keys)\n"
 "         ACTION: [p1:..p4:|exp:]A+B+Select+Start+Up+Down+Left+Right+TurboA+TurboB+bN\n"
 "                 key:NAME+NAME   mouse:X,Y[+left][+right][+middle]   mic:LEVEL\n"
 "                 cmd:reset|hardreset|coin1|coin2|mic|button|fds-insert|fds-eject|fds-next|fds-prev\n"
@@ -505,6 +507,7 @@ int main(int argc, char **argv) {
 	std::string trace_path, palette, data_dir;
 	int frames = 600, every = 0, port = 1, trace_from = 0, trace_to = INT_MAX;
 	bool hashes = false, info = false, no_save = false, list_devices = false;
+	bool latch_prerender = false;
 	std::set<int> dumps;
 	std::string input;
 	std::vector<std::string> configs, sets, devices, cheats, headers;
@@ -543,6 +546,12 @@ int main(int argc, char **argv) {
 		else if (a == "--data-dir") data_dir = next();
 		else if (a == "--no-save") no_save = true;
 		else if (a == "--trace") trace_path = next();
+		else if (a == "--input-latch") {
+			std::string l = next();
+			if (l == "prerender") latch_prerender = true;
+			else if (l == "nmi") latch_prerender = false;
+			else die("--input-latch: want nmi or prerender, not '" + l + "'");
+		}
 		else if (a == "--trace-frames") { std::string r = next(); trace_from = atoi(r.c_str()); size_t d = r.find('-'); trace_to = d == std::string::npos ? trace_from : atoi(r.c_str() + d + 1); }
 		else if (a[0] == '-') usage();
 		else rom = a;
@@ -787,7 +796,11 @@ int main(int argc, char **argv) {
 			if (!NES::Scanline) continue;
 			NES::Scanline = FALSE;
 			if (PPU::PPU[0]->SLnum == 240) break;
-			if (PPU::PPU[0]->SLnum == (RI.InputType == INPUT_FOURSCORE ? 10 : PPU::PPU[0]->SLStartNMI)) {
+			// The frame's input reaches the pads at line 241 (Furbtendulator), or with
+			// --input-latch prerender at the pre-render line (SLnum -1), where PocketVT
+			// reads the GBA keys (timeout.s line0): a game that reads its pad in vblank
+			// lines 241-260 then sees the same frame's input on both (guide s.105).
+			if (PPU::PPU[0]->SLnum == (RI.InputType == INPUT_FOURSCORE ? 10 : latch_prerender ? -1 : PPU::PPU[0]->SLStartNMI)) {
 				if (NES::GenericMulticart) Controllers::SwitchControllersAutomatically();
 				Controllers::UpdateInput();
 			}

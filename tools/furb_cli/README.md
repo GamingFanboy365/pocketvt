@@ -73,6 +73,18 @@ NES 2.0 headers whose byte 13 has junk in the high nibble are masked
 automatically (the VG Pocket 50-in-1 dump has 0x28; Furbtendulator reads the
 whole byte as the console type and crashes).
 
+Input timing (guide s.105): PocketVT reads the GBA keys once a NES frame, on
+the pre-render line (timeout.s line0), while Furbtendulator hands a frame's
+input to the pads at line 241. A game that reads its pad in vblank lines
+241-260 therefore saw every press one frame later on PocketVT, which was
+enough to change Add 'em Up's random board (seeded from a frame counter at
+the Start press) and Sky Fighter's game. compare_furb now runs furb_cli with
+`--input-latch prerender`, which latches the pads on the pre-render line as
+PocketVT does; `--latch nmi` gives the old behaviour (and the old numbers).
+With a furb_cli built before this option (the prebuilt bin/furb_cli of the
+furbtendulator repository) compare_furb warns, carries on with line 241 and
+writes `"latch": "nmi"` into report.json: rebuild it with build.py.
+
 The two emulators can diverge in game state over long runs (a ship that
 dies in one and not the other). The side-by-side image makes that obvious;
 compare early frames or re-script the input rather than trusting a late
@@ -106,8 +118,12 @@ active colour tables (the 64 NES/VT01 colours and the 4096 VT03 COLCOMP colours)
 (`$201C` bit 2) the `.idx` interleaves the even/odd half-pixel arrays, as the
 GUI does. `--every K` dumps every Kth frame, `--hashes` prints one hash per
 frame for frame-set tests, `--info` prints the ROM, its DIP switch and cheat
-definitions and exits. Frames count from power-on starting at 0. The run is
+definitions and exits. Frames count from power-on starting at 0. A frame
+runs from line 240 to line 240, and is dumped there. The run is
 deterministic: the same arguments give the same frames.
+`--input-latch nmi|prerender` says where a frame's input reaches the pads:
+line 241 (Furbtendulator's own, the default) or the pre-render line, where
+PocketVT reads the GBA keys (compare_furb's default, guide s.105).
 
 ### Input script
 

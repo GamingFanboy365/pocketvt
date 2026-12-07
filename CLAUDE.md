@@ -44,7 +44,15 @@ mismatch lines list disagreeing colour pairs (black<->colour = positional,
 colour<->colour = palette). First results: Time Pilot 100%, Scramble title 99.97% / gameplay
 99.0% (residue = the 1-px terrain edge, +-1 row; decimation or a real 1-row
 offset, undecided), Push the Ball 97.5%, Add 'em Up 81.8% with the top strip
-flagged (open item 1).
+flagged (open item 1; 99.2-99.98% since s.73, and its play session's 85% was
+the input timing below, s.105).
+Input timing (s.105): PocketVT reads the GBA keys on the pre-render line, so
+compare_furb runs furb_cli with `--input-latch prerender` (rebuild furb_cli
+with build.py; an older binary only gets a warning and line 241), and pvt_run
+re-keys whenever frametotal moves. A pad read in vblank otherwise lands one
+frame apart (Add 'em Up's board, Sky Fighter's game). furb_cli dumps a frame
+at line 240, gbaplay FTDUMP at the pre-render line: PocketVT's dump n+1 is
+Furbtendulator's frame n plus its NMI.
 furb_cli alone dumps PPM + raw palette indices + $2000/$4100 registers + palette
 RAM + CPU RAM per frame. Games can diverge over long runs; compare early frames.
 It also does what the GUI does (s.76): FDS/NSF/VS, any setting (--set/--config),
@@ -132,6 +140,10 @@ section of the change. Paste the report's table into the PR.
   verify the shipping tree is clean afterwards.
 
 ## Current state (after s.104)
+s.105 (no emulator change): Add 'em Up's 85% and Sky Fighter's 41.86% in the
+play reference were Start presses read in vblank landing one frame apart on
+the two emulators (input latch, see Reference emulator); with the pre-render
+latch both follow Furbtendulator's RAM to NES 1400 (99.59% / 96.5%).
 See MAINTAINERS_GUIDE.md s.104 (World Wide Top Scorer, VT03 419.0 and VT369
 256.13, reported with a garbled goalkeeper and texts: 4bpp sprites took the
 bottom CHR bank band's banks. vt_bands_frame_end snapshots the frame's bands
