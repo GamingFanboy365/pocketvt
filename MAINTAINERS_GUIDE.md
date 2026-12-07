@@ -8160,3 +8160,88 @@ saved from the L+R menu on the merged core (Football Training VT03, gbaplay
 driving the menu: "Save state: <NEW>", 4544 bytes compressed, 24520 free),
 so state_buffers_fit still passes there.
 
+### 107e. The merge, a stale lent slot, and the results
+
+The three agents' branches were merged here (s.105, s.106, s.107; their
+guide sections had all been numbered 105). The first full run on the merge
+(regress_out/s107) had 4 FAILs. Table Soccer VT03's title lost 1.27 (build_pvt)
+and 1.96 (devkitARM) at every menu frame to garbage in its top three GBA
+lines, although 107's branch alone scored +0.66 there and s.106's branch
+alone equal to main: an interaction. Its top band is drawn from split slot 2,
+the primary's unused pattern half lent out (vt_blk_lent 2, char base 1),
+and pages 5 and 7 of that slot kept 2bpp tiles that render_tiles_2_loop wrote
+at NES 5 (ftwatch on 0x06004A80); main re-assembles the slot in that frame.
+vt_split_repair notices a 2bpp stomp of slot 2 through one probe word per
+page. While every bank switch marked all 512 tiles dirty, the whole half was
+re-rendered and the probe always hit; with 107a marking only the changed
+pages, a render of part of a page can miss it, and which part depends on
+timing and layout, hence the interaction. vt_render_run's bit-31 call (made
+after every 2bpp render) now sets vt_split_stomp2 when the run lies in the
+lent half, and vt_split_repair rebuilds the slot whatever its probes say:
+exact, since the renderer reports its own write. Table Soccer VT03 then
+scores 98.44 on its menus, +0.66 over main (a one-line artefact on main's
+title is gone), and World Wide Top Scorer VT369's SELECT TEAM, whose flags
+showed stale tiles on main (a black bar across Argentina's, black squares on
+Italy's and France's), now draws them correctly (176 pixels at NES 60-400).
+
+Star Ally VT03's play reference at NES 1000 drops 1.30, and the regression's
+window around it (NES 992-1008) goes 98.68 to 98.24, so it stayed a FAIL. The
+window on four cores: main 98.68, s.106 alone 98.68, 107 alone 98.29, the
+merge 98.24, so it is 107. Star Ally runs BKEXTEN, so of 107 only the page
+dedupe, the faster assembly and the palette skip run there, and the palette
+skip off scores lower still over the window (98.35). NES RAM is main's on all
+801 frames from 600 to 1400, the mean over 201 reference frames (600-1400,
+every 4th) is 98.34 against main's 98.35 (13 frames worse by more than 0.5,
+16 better), and the frame at NES 1000 differs in its spinning enemy sprites,
+shown one step of animation off: the sprite tiles reach VRAM on another GBA
+frame. NES 1000 already swung by +-1.17 there in s.97-s.104. The user chose to
+accept it as a display-phase swing: carts.json gives Star Ally VT03
+ref_drift_from 1000 (the key's rule, reused; its note says why).
+
+regress.py against main (7d00ddc), 33 carts on both toolchains
+(regress_out/s107b, with Star Ally VT03's rows from s107c after the
+carts.json entry): 0 FAIL, 21 WARN, 45 PASS.
+
+Speed (NES fps over 50 s, build_pvt and devkitARM): Football Training VT03
+54.22 to 58.48 and 54.37 to 58.70, worst second 30 to 42 and 28 to 43;
+Football Training VT369 52.37 to 57.80 and 52.48 to 57.91, its worst second
+31 to 26 and 34 to 24 because the faster core reaches a later change of round
+inside the session; Math Genius 256K 48.59 to 60.00 and 48.43 to 60.00 (s.106);
+World Wide Top Scorer VT03 56.89 to 58.24 and 56.93 to 58.17, VT369 55.50 to
+56.20 and 55.70 to 56.04; Funny Coins 58.17 to 58.39 on both. Down: Math
+Genius 512K 58.00 to 57.61 on build_pvt (its sound-on drift, s.106c),
+Jumper 59.61 to 59.37 on devkitARM (its sound-on pair, swapped back and forth
+across sessions), Star Ally UM6578 58.93 to 58.72 on devkitARM (its drift);
+every other cart within 0.2.
+
+The WARNs. Football Training VT03 on both: the play reference at NES 1400
+-0.25 (its 151-frame window means 99.428 and 99.418) and the state at NES 1200
+(275 pixels), display phase after a CHR bank switch, NES RAM equal.
+Football Training VT369 on devkitARM: its worst second, as above. Table
+Soccer VT03 and Top Scorer VT369 on both: the pictures that improved, above;
+Top Scorer VT369's state also carries its carts.json stack bytes at NES 900.
+Top Scorer VT03 on both: NES 700 differs by 55 pixels, main's stray line by
+"USA" on SELECT TEAM gone (reference +0.14), and on build_pvt one more flicker
+frame at NES 655, the SELECT TEAM load in a long NES frame (open item 9).
+Sky Fighter on devkitARM: flicker frames with sound on 3 to 8, all at NES
+107, its long loading frame (open item 9, s.100d). Math Genius 512K, Jumper
+and Star Ally UM6578: the drift above (Jumper's reference swing at NES 1400
+-0.06 and its sound-on flicker as before). Star Ally VT03: the NES 1000
+swing above and its display-phase state frames. Time Pilot on both: its NES
+120 transition frame. VG Pocket on devkitARM: its launch race (NES 853-901).
+Zuma on devkitARM: reference -0.13 and +0.13 at play 700 and 1400, sound-on
+drift.
+
+Checks: the smoke ROMs pass on both toolchains, the RAM-address lint and the
+no-ROMs check are clean, the VT369 sound host test reports 0 failing, the 14
+diagnostic defines build (VT_NO_CPYLOOP added, s.106d's fix for
+VT_NO_JMPSKIP), and furb_cli's selftest reports 0 failures. No veneer lies in
+the overlay window on either toolchain. IWRAM `__bss_end__` 0x03007B48 on
+build_pvt and 0x03007B38 on devkitARM; EWRAM `__end__` 0x020124D8 and
+0x020124E4; a savestate saved from the menu on the merged core (107d's
+Memory paragraph).
+
+Not verified: real hardware; a savestate on every cart (one cart was
+saved); the IWRAM user stack on the merged core beyond s.106's Math Genius
+256K and 107's three carts (none of the merged code deepens it).
+
