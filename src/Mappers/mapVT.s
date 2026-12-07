@@ -484,10 +484,10 @@ read_vt4xxx:
 @ The read side is joy1_R (io.s) without the VS dip bits: no stack, no C.
 @ ============================================================================
 read_tk4xxx:
-    eor     r1, r12, #0x4000         @ s.105: addresses by immediates, no
+    eor     r1, r12, #0x4000         @ s.107: addresses by immediates, no
     cmp     r1, #0x17                @ literal loads from cart ROM
     beq     1f
-    cmp     r1, #0x16                @ s.105: $4016 straight to the pad (as
+    cmp     r1, #0x16                @ s.107: $4016 straight to the pad (as
     ldreq   pc, =joy0_R              @ read_vt4xxx -> IO_R would; the games
     b       read_vt4xxx              @ read it 16 times a pad poll)
 1:
@@ -509,10 +509,10 @@ write_tk4xxx:
     ldreq   r1, =vt_tk_data
     streqb  r0, [r1]
     moveq   pc, lr
-    eor     r1, r12, #0x4000         @ s.105: immediates, not literal loads
+    eor     r1, r12, #0x4000         @ s.107: immediates, not literal loads
     cmp     r1, #0x16
     bne     write_vt4xxx
-    @ s.105: bit 2 equal to the chip's clock (vt_tk_4017 bit 3 = NOT clock)
+    @ s.107: bit 2 equal to the chip's clock (vt_tk_4017 bit 3 = NOT clock)
     @ is no edge, and vt_tk_write4016 would change nothing: the pads' strobe
     @ (1 then 0) costs the stock handler only
     ldr     r1, =vt_tk_4017
