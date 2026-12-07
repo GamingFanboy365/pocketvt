@@ -10,15 +10,21 @@
 @ Everything is position-independent: branches and adr only, and the blob
 @ keeps its own literal pool.  C calls the routines through pointers set by
 @ iwram_ovl_select (NULL while the blob is not installed: C does the work);
-@ vto_jmp is an opcode handler, put in op_table by vt_patch_optable.
-@ The linker script asserts vto_end - vto_blob fits.
+@ vto_jmp and vto_sta are opcode handlers, put in op_table by
+@ vt_patch_optable.  The linker script asserts vto_end - vto_blob fits.
+@ s.106: the window held a linker veneer (__vt_bk_slot_get_veneer, now gone
+@ through long_call) 4-8 bytes past the old blob's end; check_globals.py
+@ refuses a veneer in it.  The blob fills the build_pvt window exactly
+@ (1372 bytes) and leaves 4 on the devkitARM link.
 
 #include "equates.h"
 
 	.section .text.vt_ovl, "ax", %progbits
 	.arm
 	.align 2
-	.global vto_blob, vto_swap, vto_dec48, vto_fend, vto_jmp, vto_step, vto_mix, vto_end
+	.global vto_blob, vto_swap, vto_dec48, vto_fend, vto_sta, vto_jmp, vto_step, vto_mix, vto_end
+
+VT_CPY_MIN = 16		@ s.106: fewer turns left than this run in the interpreter (6502_vt.s too)
 
 vto_blob:
 
@@ -103,31 +109,44 @@ d48_done:
 	bx lr
 
 @ ----------------------------------------------------------------------------
-@ vto_fend(u16 *b, u32 set): the 240 BG0CNT line values (b word-aligned):
+@ vto_fend(u16 *b, u32 set2): the 240 BG0CNT line values (b word-aligned):
 @ bits 2, 3 and 7 cleared, then set ORed in (ppu_vt369.c vt369_frame_end).
 @ ----------------------------------------------------------------------------
+@ s.106: a word a turn (was four: ~600 cycles a NES frame slower) and set2
+@ = set in both halves, which made room for vto_sta.
 vto_fend:
-	stmfd sp!,{r4,r5}
-	orr r1,r1,r1,lsl#16
-	mov r12,#30
-1:	ldmia r0,{r2-r5}
+	mov r12,#120
+1:	ldr r2,[r0]
 	bic r2,r2,#0x8C
 	bic r2,r2,#0x8C0000
 	orr r2,r2,r1
-	bic r3,r3,#0x8C
-	bic r3,r3,#0x8C0000
-	orr r3,r3,r1
-	bic r4,r4,#0x8C
-	bic r4,r4,#0x8C0000
-	orr r4,r4,r1
-	bic r5,r5,#0x8C
-	bic r5,r5,#0x8C0000
-	orr r5,r5,r1
-	stmia r0!,{r2-r5}
+	str r2,[r0],#4
 	subs r12,r12,#1
 	bne 1b
-	ldmfd sp!,{r4,r5}
 	bx lr
+
+@ ----------------------------------------------------------------------------
+@ s.106: vto_sta: STA ($nn),Y on a VT cart (op_table, the byte that decodes
+@ to $91; vt_patch_optable), the IWRAM front of vt_sta_iiy (6502_vt.s).  Not
+@ followed by INY, or followed by INY and an operand byte within VT_CPY_MIN
+@ above Y (a CPY #n loop with few turns left, or the end of a BNE loop),
+@ the interpreter's _91 runs; anything else goes to vt_sta_iiy_go in ROM,
+@ which runs a copy loop natively (vt_cpyloop.c) or falls back to _91.
+@ ----------------------------------------------------------------------------
+vto_sta:
+	ldrb r1,[m6502_pc,#1]
+	ldr r1,[m6502_optbl,r1,lsl#2]
+	ldr r2,vto_l_c8
+	cmp r1,r2
+	ldrne pc,vto_l_91
+	ldrb r1,[m6502_pc,#3]
+	rsb r1,m6502_y,r1,lsl#24
+	cmp r1,#(VT_CPY_MIN + 1) << 24
+	ldrlo pc,vto_l_91
+	ldr pc,vto_l_go
+vto_l_c8: .word _C8
+vto_l_91: .word _91
+vto_l_go: .word vt_sta_iiy_go
 
 @ ----------------------------------------------------------------------------
 @ vto_jmp: JMP abs on a VT cart (op_table[$4C], or the raw byte that decodes
@@ -145,8 +164,8 @@ vto_jmp:
 	bne 2f
 1:
 #ifdef VT_NO_JMPSKIP
-	ldr pc,=_4C
-#endif
+	ldr pc,=_4C			@ s.106: the skip below is compiled out, so the blob still fits
+#else
 	ldrb r0,[m6502_pc]
 	ldrb r1,[m6502_pc,#1]
 	ldr_ r2,lastbank
@@ -169,6 +188,7 @@ vto_jmp:
 	mul r0,r2,r1
 	sub cycles,cycles,r0,lsl#CYC_SHIFT
 	ldr pc,=_4C
+#endif
 2:	ldrb r0,[r2,#0x22]		@ encryption_next
 	strb r0,[r2,#0x20]		@ -> encryption_active
 	mov r0,#0

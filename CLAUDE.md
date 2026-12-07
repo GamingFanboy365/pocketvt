@@ -44,7 +44,15 @@ mismatch lines list disagreeing colour pairs (black<->colour = positional,
 colour<->colour = palette). First results: Time Pilot 100%, Scramble title 99.97% / gameplay
 99.0% (residue = the 1-px terrain edge, +-1 row; decimation or a real 1-row
 offset, undecided), Push the Ball 97.5%, Add 'em Up 81.8% with the top strip
-flagged (open item 1).
+flagged (open item 1; 99.2-99.98% since s.73, and its play session's 85% was
+the input timing below, s.105).
+Input timing (s.105): PocketVT reads the GBA keys on the pre-render line, so
+compare_furb runs furb_cli with `--input-latch prerender` (rebuild furb_cli
+with build.py; an older binary only gets a warning and line 241), and pvt_run
+re-keys whenever frametotal moves. A pad read in vblank otherwise lands one
+frame apart (Add 'em Up's board, Sky Fighter's game). furb_cli dumps a frame
+at line 240, gbaplay FTDUMP at the pre-render line: PocketVT's dump n+1 is
+Furbtendulator's frame n plus its NMI.
 furb_cli alone dumps PPM + raw palette indices + $2000/$4100 registers + palette
 RAM + CPU RAM per frame. Games can diverge over long runs; compare early frames.
 It also does what the GUI does (s.76): FDS/NSF/VS, any setting (--set/--config),
@@ -131,8 +139,36 @@ section of the change. Paste the report's table into the PR.
   two correct cores: confirm with -DVT_NO_SPEEDHACK builds (s.97e). Always build them into a SEPARATE build dir and
   verify the shipping tree is clean afterwards.
 
-## Current state (after s.104)
-See MAINTAINERS_GUIDE.md s.104 (World Wide Top Scorer, VT03 419.0 and VT369
+## Current state (after s.107)
+s.107 (Football Training VT03 54.2 -> 58.5, VT369 52.4 -> 57.8, Top Scorer
+VT03 56.9 -> 58.2 NES fps): a sprite bank switch copies and dirties only the
+changed 1K pages while vt_render_run owns the tile writes (vt_render_owns),
+the rebuild sends only rebuilt pages (vt_chr4_copy_pages), equal-source pages
+are copied, vt_build_16color_palette is skipped when its inputs and the GBA
+palette entries it wrote (vt_pal_out) are unchanged (vt_pal_unchanged),
+8-bit-bus 4bpp pages and band map rows decode by bit-matrix merges
+(vt_c2p_page8/cells8), vt_bm_frame reuses an unchanged line scan
+(vt_bm_same_copy) and tests quiet rows in one ARM pass (vt_bm_busy_rows), and
+mapper 419's pad strobes skip the TK-8007 handler. Any 2bpp render into a
+lent split slot 2 sets vt_split_stomp2 and vt_split_repair rebuilds the slot
+(the probes miss partial-page renders: Table Soccer VT03's title garbage in
+the merge, s.107e). EWRAM +2180 bytes. Star Ally VT03 has ref_drift_from 1000
+(its NES 1000 animation-phase swing, accepted by the user).
+s.105 (no emulator change): Add 'em Up's 85% and Sky Fighter's 41.86% in the
+play reference were Start presses read in vblank landing one frame apart on
+the two emulators (input latch, see Reference emulator); with the pre-render
+latch both follow Furbtendulator's RAM to NES 1400 (99.59% / 96.5%).
+See MAINTAINERS_GUIDE.md s.106 (Math Genius 256K 48.6 -> 60 NES fps: its
+NMI copies 896 bytes ROM -> RAM a frame with LDA ($zs),Y / STA ($zd),Y / INY
+/ [CPY #n] / BNE|BCC; on VT carts STA ($nn),Y is vto_sta (overlay) /
+vt_sta_iiy (ROM), and vt_cpy_c (vt_cpyloop.c) runs such a loop natively,
+turn by exact cycle cost, only the turns that fit in the timeslice, leaving
+the rest to the interpreter at the LDA; loops with <= 16 turns left stay
+interpreted; -DVT_NO_CPYLOOP turns it off. A linker veneer
+(__vt_bk_slot_get_veneer) sat inside the overlay window and a longer blob
+hung the BKEXTEN carts: vt_bk_slot_get is long_call, check_globals.py
+refuses a veneer there, the blob fills the build_pvt window exactly),
+s.104 (World Wide Top Scorer, VT03 419.0 and VT369
 256.13, reported with a garbled goalkeeper and texts: 4bpp sprites took the
 bottom CHR bank band's banks. vt_bands_frame_end snapshots the frame's bands
 (vt_sb_*, published with the PIX16EN lines); a sprite whose band reads a page
@@ -258,11 +294,12 @@ states, sound) and s.77-78 (raster-split slots, speed).
   menus 99.5%, matches 97-99% with exact colours), Star Ally UM6578 (UM6578,
   405; title 100%, gameplay 98-99% where the game state has not drifted,
   54-61 fps). s.99: Football Training VT03 (419, 98.4-99.6%, 54 fps since
-  s.100), Football Training VT369 (99.3-99.7%, 52 fps), Let's Count (98.4-99.4%, 60
+  s.100; 58.5 since s.107), Football Training VT369 (99.3-99.7%, 52 fps; 57.8
+  since s.107), Let's Count (98.4-99.4%, 60
   fps) and Speed Type (99.3-99.9%, 59.3 fps), all 256.13 VT369 but the first,
   all through band map mode. s.101: Battle Field (VT369 256.13, enhanced
   8bpp; 99.1-99.99%, 60 fps). s.102: Math Genius 256K (VT369 256.13, two
-  BG bases a frame; 100% at every reference frame, 48.7 fps) and 512K
+  BG bases a frame; 100% at every reference frame, 48.7 fps; 60 since s.106) and 512K
   (98.9-100%, 57.7 fps). s.103: Tent (VT369 256.13; A starts a level, as on
   Furbtendulator; title 100%, play 99.9%; 60 fps but ~1 s at 49 when a level
   starts). s.104: World Wide Top Scorer VT03 (419.0; gameplay 97.4-99.0%,
@@ -344,11 +381,13 @@ states, sound) and s.77-78 (raster-split slots, speed).
   Fighter 60 (58.7 mean over the s.97 session: a 3 s dip while its second loop
   is found, s.98), Funny Coins 57-58 mean (music-start dip 3-5 s, s.98f), Fire
   Fighter 54-60 in gameplay, Jumper 54-60 (s.96); s.99: Speed Type 59.3,
-  Let's Count 60, Football Training VT369 52 and VT03 54 (s.100; gameplay
+  Let's Count 60, Football Training VT369 52 and VT03 54 (s.100; 57.8 and
+  58.5 since s.107; gameplay
   45-60, menus 60, a ~1 s dip to ~20 at a change of round; 31-33 before s.99g);
   s.102: Math Genius 512K 57.7 (33-35 before), 256K 48.7 (24-26; the game's
   copy loop at $C530 and its 6502 code in EWRAM: 633 tile slots evict the
-  VRAM PRG copy).
+  VRAM PRG copy); s.106: 256K 60.0 (copy loops native), Fire Fighter 60 in
+  the regression session and in play.
 - Frame pacing (s.87a): every GBA vblank is a credit, every NES frame spends
   one; the frame end waits only without credit (vt_vsync_ahead). Speed probes
   can show 61-62 while a slow stretch is made up; the average stays 60.
@@ -442,11 +481,14 @@ states, sound) and s.77-78 (raster-split slots, speed).
   every test ROM boots through the real BIOS (`compare_furb.py --bios
   reference/gba_bios.bin`, BIOS supplied by the user, gitignored).
 - IWRAM overlay (s.96): the IWRAM code of konami.o, map023771.o, map1.o,
-  map4.o and map9.o sits at __iwram_ovl_start-__iwram_ovl_end (1388 bytes);
-  on a VT cart loadcart.c (iwram_ovl_select) puts src/vt_ovl.s there (1368
-  bytes since s.97, 20 free on the devkitARM link; position-independent ARM,
-  a link ASSERT checks the fit) and sets vt_ovl_swap / vt_ovl_dec48 /
-  vt_ovl_fend / vt369_mixp / vt_ovl_jmp; any other cart gets the mapper code
+  map4.o and map9.o sits at __iwram_ovl_start-__iwram_ovl_end (1372 bytes
+  on build_pvt since s.106); on a VT cart loadcart.c (iwram_ovl_select) puts
+  src/vt_ovl.s there (1372 bytes since s.106: NO room left on build_pvt, 4
+  expected on devkitARM; position-independent ARM, a link ASSERT checks the
+  fit; ld's veneers land in this window, so IWRAM code calling ROM must use
+  long_call: check_globals.py refuses a veneer there, s.106b) and sets
+  vt_ovl_swap / vt_ovl_dec48 / vt_ovl_fend / vt369_mixp / vt_ovl_jmp /
+  vt_ovl_sta; any other cart gets the mapper code
   back. NULL pointers mean the C versions run. Nothing a VT cart runs may live
   in those five objects' .iwram. -DVT369_DEC48_CHECK runs the IWRAM and C
   decoders side by side.
@@ -500,14 +542,12 @@ states, sound) and s.77-78 (raster-split slots, speed).
    modelled in vt_timer_clk0 (no test cart). The finder samples the 6502 only
    at a vblank or a sprite-0 hit, so a cart whose samples keep landing in an
    interrupt handler finds its loop late (s.99d). Football Training runs
-   52-54 fps (s.100); left in its frame: band map mode's frame
-   end ~36K cycles of per-row bookkeeping, vt_build_16color_palette every
-   vblank ~8K (a skip needs every other GBA palette writer to invalidate it),
-   mapper 419's joypad/register handlers ~17K on the VT03 cart, and after
-   each sprite bank switch the flush (~40 lines), the page assembly (140-275
-   lines) and the 16K VRAM copy (~50), which now run after the HBlank DMA
-   set-up but still past the vblank: the tiles change mid-picture for a
-   frame (s.100a). The 2bpp re-render is gone for SP16EN carts (s.100b). From s.98: Funny Coins with the input moved
+   57.8-58.5 fps (s.107); left in its play: vt_bm_busy_rows ~11K and
+   vt_bm_same_copy ~9K (EWRAM-bound compares), scale75 7.5K, mapper 419's
+   handlers ~13K; its dips are scene changes (band map row decodes 25-39K,
+   the game's ADPCM stream to the TK-8007 ~40K a frame). After a sprite bank
+   switch the tiles still change mid-picture for a frame (s.100a); copying
+   the OBJ slots at the rebuild did not help (s.107). From s.98: Funny Coins with the input moved
    3 frames slows in a loop at $CF27-$CF3A that reads the joypad ~2600 times
    a NES frame and touches VT369 registers and CHR banks (no finder hacks I/O
    reads; 52 fps mean in that session, 50 on main); its music-start dip is
@@ -539,7 +579,7 @@ states, sound) and s.77-78 (raster-split slots, speed).
    check runs with sound on. s.102: base slot 1 of the enhanced BG cache
    shares no tiles by content, and a third BG base in one frame is drawn
    with the top band's (no test cart has three); the 256K Math Genius runs
-   at 48.7 fps (its copy loop at $C530, 6502 code in EWRAM).
+   at 60 since s.106 (its copy loop at $C530 runs natively).
    Speed at x3: Fire Fighter 54-60 (s.89, before the s.96 overlay; not
    re-measured), Jumper's level reloads 54 (s.96g: tile-cache cell updates,
    ~530K cycles in the first reload frame, Thumb from ROM; the overlay has

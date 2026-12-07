@@ -279,7 +279,8 @@
     "0x01E4",
     "0x04FB"
    ],
-   "note": "two bytes differ between toolchains at NES 1000 and agree again by 1200 (s.97d)"
+   "ref_drift_from": 1000,
+   "note": "two bytes differ between toolchains at NES 1000 and agree again by 1200 (s.97d). ref_drift_from 1000: the play session at NES 1000 shows its spinning enemy sprites a step of animation off on one core or another (+-1.17 in s.97-s.104; -1.30 with s.107's faster CHR assembly, whose NES RAM is main's on all 801 frames from 600 to 1400 and whose mean over 201 reference frames is unchanged, 98.34 against 98.35): a display-phase swing, not a fault (s.107e). It is not sound-on drift; the key is reused for its rule"
   },
   {
    "id": "Table_Soccer_VT03",

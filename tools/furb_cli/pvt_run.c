@@ -14,6 +14,7 @@
  *   OUTPREFIX_tNNNN.geom  160 lines "hofs vofs" from dma0buff (row mapping)
  * SCRIPT: file of lines "FIRST LAST KEYMASK" (NES frames, GBA key bits:
  *   A=1 B=2 Select=4 Start=8 Right=16 Left=32 Up=64 Down=128).
+ * Keys are set again whenever frametotal moves, inside a GBA frame too.
  * Also writes OUTPREFIX_timeline.txt: "gba_frame nes_frames" per GBA frame.
  * Env PVT_DUMP="ADDR:LEN,..." (hex): at each target also write the GBA bus
  * range to OUTPREFIX_tNNNN_ADDR.bin (VRAM, OAM, EWRAM state for diagnosis).
@@ -85,12 +86,25 @@ int main(int argc, char **argv) {
 	unsigned done = 0;
 	char captured[4096] = {0};
 	for (unsigned g = 0; g < maxgba && done < nt; g++) {
-		unsigned nf = c->busRead32(c, ft), keys = 0;
-		for (unsigned i = 0; i < ns; i++)
-			if (nf >= spans[i].first && nf <= spans[i].last) keys |= spans[i].keys;
-		c->setKeys(c, keys);
-		c->runFrame(c);
-		nf = c->busRead32(c, ft);
+		/* Keys follow frametotal inside the GBA frame (s.105): PocketVT reads them
+		 * once a NES frame, on the pre-render line, just before frametotal counts
+		 * that frame, so pressing them as soon as frametotal moves gives NES frame
+		 * n exactly the keys of n, even when a GBA frame runs two or three NES
+		 * frames (catching up after a slow one).  Keyed once per GBA frame, those
+		 * frames saw the first one's keys. */
+		unsigned nf = c->busRead32(c, ft), cur = ~0u;
+		uint32_t f0 = c->frameCounter(c);
+		do {
+			if (nf != cur) {
+				unsigned keys = 0;
+				for (unsigned i = 0; i < ns; i++)
+					if (nf >= spans[i].first && nf <= spans[i].last) keys |= spans[i].keys;
+				c->setKeys(c, keys);
+				cur = nf;
+			}
+			c->runLoop(c);
+			nf = c->busRead32(c, ft);
+		} while (c->frameCounter(c) == f0);
 		fprintf(tl, "%u %u\n", g, nf);
 		for (unsigned i = 0; i < nt; i++) {
 			if (captured[i] || nf < targets[i] + 1) continue;

@@ -50,6 +50,9 @@ ap.add_argument('--search', type=int, default=4, help='pixel shift searched eith
 ap.add_argument('--set', action='append', default=[], help='furb_cli setting, e.g. VT03Palette=1')
 ap.add_argument('--furb-arg', action='append', default=[], help='extra furb_cli argument (repeatable), e.g. --furb-arg=--header --furb-arg=13=8')
 ap.add_argument('--furb', default=os.path.join(FB, 'build', 'furb_cli'))
+ap.add_argument('--latch', choices=('prerender', 'nmi'), default='prerender',
+                help="when furb_cli hands a frame's input to the pads: the pre-render line, where "
+                     "PocketVT reads the GBA keys (default, guide s.105), or Furbtendulator's own line 241")
 ap.add_argument('--out', default='furbcmp')
 ap.add_argument('--keep', action='store_true', help='keep raw captures/dumps in OUT/raw')
 ap.add_argument('--bios', help='boot PocketVT through this real GBA BIOS (gba_bios.bin) instead of mGBA HLE')
@@ -128,6 +131,20 @@ timeline = [tuple(map(int, l.split())) for l in open(pv + '_timeline.txt')]
 dumps = sorted({f for t in targets for f in range(max(0, t - a.window), t + a.window + 1)})
 cmd = [a.furb, os.path.abspath(a.rom), '--frames', str(max(dumps) + 1), '--dump', ','.join(map(str, dumps)),
        '--out', os.path.join(tmp, 'fb'), '--port', str(a.port), '--quiet']
+# Input timing (s.105): PocketVT reads the GBA keys once a frame, on the pre-render
+# line (timeout.s line0); Furbtendulator hands a frame's input to the pads at line
+# 241.  A game that reads its pad in vblank (Add 'em Up, Sky Fighter's title) saw
+# each press one frame later on PocketVT, and its random board / game diverged.
+if a.latch == 'prerender':
+    u = subprocess.run([a.furb], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    if '--input-latch' in u:
+        cmd += ['--input-latch', 'prerender']
+    else:
+        # An older furb_cli (the prebuilt bin/furb_cli of the furbtendulator repo):
+        # carry on with its line-241 latch, and say so in the output and report.
+        print('compare_furb: WARNING: %s predates --input-latch (rebuild it with python3 '
+              'tools/furb_cli/build.py); its input reaches the pads at line 241' % a.furb)
+        a.latch = 'nmi'
 if script:
     cmd += ['--input', script]
 for s in a.set:
@@ -312,7 +329,7 @@ for t in targets:
     for cf in mismatch_pairs[:4]:
         print('        mismatch: ref %s (PocketVT usually %s) shows as %s on %d px' % (cf['ref'], cf['usually'], cf['got'], cf['px']))
 
-json.dump(dict(rom=a.rom, core=a.core, input=script, port=a.port, results=report),
+json.dump(dict(rom=a.rom, core=a.core, input=script, port=a.port, latch=a.latch, results=report),
           open(os.path.join(a.out, 'report.json'), 'w'), indent=1)
 if not a.keep:
     shutil.rmtree(tmp)

@@ -7813,3 +7813,435 @@ phase, and the Top Scorer state entries in carts.json. The smoke ROMs pass
 on both toolchains, the lint is clean, the 13 diagnostic defines build, and
 IWRAM `__bss_end__` stays 0x03007B48 on both (all new state is EWRAM_BSS).
 
+
+## 105. The two worst reference scores: an input-timing convention, not drift
+
+The s.104h regression had two outliers against Furbtendulator in the play
+reference session (Start at NES 100, 300 and 500, Right held from 600, A
+tapped every 50 frames), on main as on s.104: Add 'em Up 99.01% at NES 200
+but 84.8-85.8% at 450-1400, and Sky Fighter (VT369) 97-98% to NES 1000 but
+41.86% at 1400. Neither is a picture fault, and neither is the VT369 sound
+HLE drifting: both games saw the Start press one NES frame later than
+Furbtendulator did, because the two emulators read the pad at different
+points of a frame. No emulator code changed; the reference harness now
+latches input where PocketVT does.
+
+### 105a. Add 'em Up: a board seeded from a frame counter
+
+The puzzle board at NES 450 holds other numbers on the two emulators
+(cmp_t0450: every number tile red). NES RAM (furb_cli `--dump`, gbaplay
+FTDUMP) agrees through NES 300 apart from scratch bytes; PocketVT's dump at
+frametotal n+1 is Furbtendulator's frame n throughout (gbaplay dumps at the
+pre-render line, furb_cli at line 240). The board is drawn by $F5E5-$F632,
+which calls $E5A3: `LDY $23 / LDA $E5AD,Y / STA $24 / INC $23`. $23 is a
+counter the main loop bumps once a frame, so the board depends only on the
+frame in which the game sees Start. Furbtendulator stops counting at $24
+(frame 300); PocketVT one frame later, at $25, and every number differs.
+With Furbtendulator's Start moved to 301-305 the RAM agrees byte for byte
+afterwards (only the scratch byte $37 and $5A7 differ).
+
+### 105b. Why one frame: where each emulator hands input to the game
+
+PocketNES reads REG_KEYINPUT once a NES frame, on the pre-render line
+(timeout.s line0), and frametotal counts those lines; the harnesses press
+keys by frametotal. Furbtendulator's frame runs from line 240 to line 240
+(its --trace starts each frame at SL 240) and Controllers::UpdateInput
+copies the frame's pad into the controllers at line 241. A game that reads
+its pad in the vblank lines 241-260 therefore gets frame f's input on
+Furbtendulator and frame f-1's on PocketVT; a read in lines 0-239 gets frame
+f's on both. Add 'em Up reads $4016 at line 252 in its NMI. Sky Fighter's
+title NMI reads at line 252 too, while in play its NMI runs long and reads
+at line 9: there the plain input lines up, so neither a shift of the whole
+script nor PocketVT's line-0 timing alone explains every press.
+
+### 105c. Sky Fighter: the same, and no drift
+
+With the Start presses moved one frame later on Furbtendulator only (the
+play presses as they were), Sky Fighter's NES RAM matches PocketVT's (sound
+on, build_pvt) at every 20th frame from 500 to 1400, game over included,
+except objects updated by the NMI around the pre-render line, where the two
+dumps are taken at different points ($25C-$25E, $A04-$A14 one step apart).
+Moving all input one frame instead makes the player's shots one frame early
+from NES 1052 and a shot that hits at 1094 on Furbtendulator misses on
+PocketVT; with the original input the game differs from NES 110. At NES 1400
+Furbtendulator was back on the battleplane select screen (its pilot had died
+earlier), PocketVT at GAME OVER, and the window held only black frames.
+
+A -DVT369_SND_OFF build is no help here: without the sound CPU Sky Fighter
+is in another state from boot (RAM differs at NES 148), so its state check
+stays an old-against-new comparison.
+
+### 105d. furb_cli --input-latch, compare_furb --latch
+
+furb_cli takes `--input-latch prerender`: UpdateInput runs on the pre-render
+line (SLnum -1) instead of line 241, which is exactly PocketNES's point; the
+default (nmi) is unchanged and its frames are byte-identical to the old
+build's. compare_furb passes it by default (`--latch nmi` for the old
+numbers) and records the latch in report.json; with a furb_cli that predates
+the option (the prebuilt bin/furb_cli of the furbtendulator repository) it
+warns and keeps line 241, so rebuild with tools/furb_cli/build.py. The ref
+cache key includes the argument. selftest.py checks both latches with its
+NMI-reading ROM (A pressed from frame 10 shows in frame 10, or in frame 11
+with prerender). With the new latch, unchanged input and the same main core,
+Furbtendulator's RAM follows PocketVT's to NES 1400 on both carts.
+
+pvt_run also sets the keys again whenever frametotal moves inside a GBA
+frame (runLoop until the frame counter moves, instead of runFrame): a GBA
+frame that runs two or three NES frames after a slow one (VG Pocket at its
+game launch: NES 662 -> 665, 705 -> 707, 805 -> 807) gave all of them the
+first one's keys. No score in the sessions below changed with it.
+
+### 105e. Results
+
+compare_furb on the regression's two reference sessions, the same main core
+(build_pvt), furb_cli built from this tree: line 241 (the old numbers,
+identical to s.104h's ref_new) against the pre-render latch. Every cart and
+frame not listed is unchanged.
+
+| cart | session | line 241 | pre-render |
+|---|---|---|---|
+| Add 'em Up | play 200/450/700/1000/1400 | 99.01 85.82 84.82 85.74 85.80 | 99.01 99.83 99.59 99.59 99.59 |
+| Sky Fighter | play | 97.16 97.39 98.01 98.32 41.86 | 99.10 99.52 99.31 99.62 96.50 |
+| Sky Fighter | std 150/400/700 | 100.00 98.06 96.28 | 100.00 99.45 97.74 |
+| Sky Fighter VT09 | play | 99.45 99.39 99.07 99.07 99.07 | 99.45 99.39 99.31 99.31 99.31 |
+| Football Training VT369 | play | ... 99.27 98.65 | ... 99.27 99.64 |
+| Jewel Master VT369 | play | ... 99.86 98.40 | ... 99.86 99.86 |
+| Speed Type | play | ... 99.90 99.47 99.31 | ... 99.92 99.92 99.91 |
+| Soccer 2009 | play | 99.82 99.60 99.74 99.45 99.81 | 99.82 99.78 99.84 99.77 99.88 |
+| Soccer 2009 | std | ... 99.54 | ... 99.84 |
+| Star Ally UM6578 | play | ... 98.76 | ... 99.46 |
+| Star Ally VT03 | play | 99.04 97.78 99.18 99.02 98.44 | 99.04 98.18 98.75 99.17 99.72 |
+| Top Scorer VT369 | play | ... 97.11 | ... 97.68 |
+| Math Genius 512K | std | 98.84 100.00 98.84 | 98.84 100.00 100.00 |
+| Scramble | std / play | 98.92 at 700 / 99.41 at 450 | 99.14 / 99.33 |
+| Math Genius 512K | play | ... 98.98 98.86 98.88 | ... 98.93 98.02 98.37 |
+| Jumper | play | ... 98.42 99.91 | ... 99.93 99.41 |
+| Time Pilot | play | ... 98.99 97.83 | ... 98.25 97.74 |
+| Aero Gyrodine | play | ... 99.36 98.22 98.85 | ... 96.64 98.00 98.25 |
+| VG Pocket VT09 | play | ... 98.73 98.74 | ... 39.56 57.18 |
+
+The losses are games whose state already differs from Furbtendulator's for
+another reason, so which latch happens to pick the same path is luck:
+Aero Gyrodine counts $EA in the `INC $EA / LDA $2002 / BPL` wait at $C6EE
+from NES ~149 (Furbtendulator $1C, PocketVT $23 after it: seven 12-cycle
+turns, under a line of CPU/vblank timing; the same on a -DVT_NO_SPEEDHACK
+build), so its game after the Start at 500 differs either way. Time Pilot's
+RAM differs in 200+ bytes from NES 150 on with either latch. VG Pocket
+launches its game at NES ~740 with ~110 RAM bytes different on either latch
+(the s.97e launch race) and the game it starts reads the pad at line 257;
+with line 241 Furbtendulator happened to follow PocketVT two frames apart
+after the A at 800, with the pre-render latch it took another path. Jumper
+is a ref_drift_from cart (sound on). No emulator code changed, so the state
+and speed checks are unaffected; regress.py compares both cores against the
+same reference, so the change moves both columns alike.
+
+Open: PocketVT's own latch could move to line 241 (the read of REG_KEYINPUT
+in timeout.s line0 plus refreshNESjoypads, with the link-cable wait there).
+Games that read the pad in their NMI would answer a press one frame sooner,
+as on Furbtendulator and nearer the console's live reads; every cart's state
+check against an older core would then differ wherever input is pressed, so
+it waits for a decision.
+
+## 106. Math Genius 256K at 60: copy loops run natively
+
+Math Genius 256K (VT369, 256.13) ran at 48.6 NES fps (s.102). cycprof over
+the regression's speed keys (NES 900 on) put 345K GBA cycles in a NES frame,
+a third of it in one routine of the game's NMI ($C510): it maps $8000 with
+$4107/$4108 and copies 896 bytes from cart ROM to RAM $0900-$0C7F every
+frame, three pages with LDA ($3B),Y / STA ($3D),Y / INY / BNE and 128 bytes
+with the same loop closed by CPY #$80 / BCC. The interpreter spent ~145 GBA
+cycles a byte there (LDA ($nn),Y ~53, STA ($nn),Y ~48, INY ~18, the branch
+~26; the 6502 code runs from EWRAM, s.102): ~130K cycles a NES frame. The
+rest of the frame was the game's other work, the NMI and the enhanced
+picture, none of it larger than ~15K.
+
+### 106a. The copy loop in C
+
+On a VT cart op_table's STA ($nn),Y (the raw byte that decodes to $91) is
+vto_sta, an IWRAM front in the overlay (vt_ovl.s), or vt_sta_iiy in ROM
+when the overlay is out (6502_vt.s; vt_patch_optable installs it, so the
+encryption tables and the $4169 swaps carry it like any handler). Not
+followed by INY, or followed by INY and an operand byte within VT_CPY_MIN
+(16) above Y, it goes straight to _91: a CPY #n loop with few turns left
+runs quicker in the interpreter (Math Genius has ~70 two-turn loops a frame,
+Football Training a ten-turn one eight times a frame; with the threshold at
+8 Football Training VT03's frame was the same, the C costing what it saved).
+Otherwise vt_sta_iiy_go calls vt_cpy_c (vt_cpyloop.c, on the EWRAM stack),
+which takes the loop only when it is exactly
+
+    P:   LDA ($zs),Y      (op_table entry _B1)
+         STA ($zd),Y      (this one)
+         INY              (_C8)
+         [CPY #n]         (_C0)
+         BNE P | BCC P    (_D0/_D0y, _90/_90y; offset -7 or -9)
+
+with the source in cart ROM through a rom_Rx0 handler (one 8K bank, no
+side effects), the destination in CPU RAM through ram_W above the zero page
+(so the pointers cannot change) without a mirror wrap, the code not in the
+RAM it writes, no Y wrap before the exit, and neither idle-loop slot holding
+the branch. It finishes the current turn (STA, INY, CPY, branch), then runs
+whole turns while each one ends with `cycles` >= 0, which is when the
+interpreter's check after every instruction lets it go on, and the final
+turn whose branch falls through. Turns cost what the handlers charge: LDA 5
+(+1 when the low byte of the pointer plus Y crosses a page), STA 6, INY 2,
+CPY 2, a taken branch 3 (+1 across a page of the ARM pointers, as _D0 and
+_90 compute it), a branch not taken 2, all at vt_cpu_x3's rate. The turns
+that fit are counted with one division and copied a word at a time where
+source and destination agree mod 4 (newlib's memcpy went a byte at a time,
+~19 cycles a byte). The registers come back as the last INY or CPY left
+them (A the last byte, m6502_nz, C for the CPY forms) and the stub
+dispatches the next opcode (the LDA, or the one after the loop) without a
+charge, as a handler's fetch does with cycles >= 0. A turn that does not
+fit is left to the interpreter at the LDA, so every timeslice ends where it
+did. There is no new machine state (vt_cpy_r is the stub's scratch), so
+nothing goes into VTST. -DVT_NO_CPYLOOP (in CI's diagnostic list) leaves
+op_table's $91 alone.
+
+Cost now: ~4.5 cycles a byte for the copy, ~1.2K a call of vt_cpy_c (Thumb
+from ROM; ~7 calls a frame), ~6.5K a frame for the small loops' STA in _91
+as before. A first version did the turns one by one in C (~120 cycles a
+byte), and a version with the whole prefilter in ROM cost ~140 cycles per
+two-turn-loop STA (~19K a frame): ROM code runs at ~4-10 cycles an
+instruction here.
+
+### 106b. A linker veneer inside the overlay window
+
+vto_sta needed 52 bytes of IWRAM. vto_fend now does a word a turn with the
+set bits already in both halves (vt369_frame_end passes set * 0x10001),
+~40 bytes smaller and ~600 cycles a NES frame slower on the enhanced VT369
+carts. The first build with the longer blob hung Jewel Master VT03, Sky
+Fighter VT09 and VG Pocket within 15 NES frames: ld had put
+__vt_bk_slot_get_veneer (vt_bk_write_cell, IWRAM Thumb, calling
+vt_bk_slot_get in ROM) at the end of .iwram, which is inside
+__iwram_ovl_start..__iwram_ovl_end, 4 bytes past the old blob's end on
+build_pvt (8 on devkitARM): the old blob stopped short of it by luck, and
+only the BKEXTEN carts call it. vt_bk_slot_get is long_call now, so the veneer
+is gone (and the window 16 bytes smaller: 1372 on build_pvt, which the blob
+fills exactly, 1376 expected on devkitARM, not checked), and
+tools/check_globals.py fails the build_pvt link when a veneer lands in the
+window.
+
+### 106c. Results
+
+regress.py against main (7d00ddc), build_pvt only, on Math Genius 256K and
+512K, Fire Fighter VT369, Funny Coins, Sky Fighter, Jumper and Tent:
+
+| Cart | Toolchain | Verdict | ref | speed | state |
+|---|---|---|---|---|---|
+| Math_Genius_512K | pvt | WARN | PASS | WARN | PASS |
+| Fire_Fighter_VT369 | pvt | PASS | PASS | PASS | PASS |
+| Funny_Coins | pvt | PASS | PASS | PASS | PASS |
+| Jumper_SMB_hack | pvt | PASS | PASS | PASS | PASS |
+| Math_Genius_256K | pvt | PASS | PASS | PASS | PASS |
+| Sky_Fighter | pvt | PASS | PASS | PASS | PASS |
+| Tent | pvt | PASS | PASS | PASS | PASS |
+
+Math Genius 256K: 48.59 to 60.00 NES fps, worst second 48 to 60; its
+pictures stay 100.00 at every reference frame, and with -DVT369_SND_OFF its
+NES RAM is main's byte for byte at NES 200-2400 (ten frames), also on a
+build that forces the ROM stub (vt_ovl_sta NULL) and on -DVT_NO_CPYLOOP.
+Its profile: 345K to ~240K cycles of work a NES frame, the rest waiting.
+Math Genius 512K's WARN (58.00 to 57.63) is its sound-on drift: it never
+reaches vt_cpy_c, and with the speed keys moved 2 or 5 NES frames both
+cores run 57.77 and 58.04. Fire Fighter VT369 runs 60.00 on main already,
+in this session and in a second one with every direction and A/B over
+3000 GBA frames (s.89's 54-60 is out of date); nothing in it was changed.
+cycprof over all 33 carts (NES 900 on, speed keys): only Math Genius 256K,
+Speed Type (~0.8K a frame in the C) and Tent (never past the prefilter)
+reach vt_cpy_c. IWRAM `__bss_end__` stays 0x03007B48; Math Genius 256K's
+lowest user stack over 100M steps is 0x03007C08.
+
+Not verified when this was written: the devkitARM build (the overlay
+window size there, the veneer check is only in build_pvt.sh), and the state
+check on the carts outside the list above, in particular the BKEXTEN carts
+after the long_call change (they boot and run past NES 500 on build_pvt) and
+Speed Type, the one other cart whose loops run natively. 107e has the merged
+run on both toolchains: the devkitARM link fits (window 0x03006C78-
+0x030071D4) with no veneer inside the window on either toolchain, and every
+cart is state-checked there.
+
+### 106d. -DVT_NO_JMPSKIP and the full overlay
+
+With the blob filling the build_pvt window, -DVT_NO_JMPSKIP (s.97) no longer
+linked: its `ldr pc,=_4C` ahead of vto_jmp's skip added 4 bytes ("vt_ovl.s
+does not fit over the mapper IWRAM code"). The skip after it is dead code
+under that define, so it is now compiled out there (#else ... #endif) and
+the diagnostic blob is smaller than the shipping one. The shipping core is
+byte-identical. Any further IWRAM overlay code needs room found first.
+
+## 107. Football Training and Top Scorer VT03: the frame's fixed costs
+
+The user asked for bugs and speed to be looked for with subagents; s.105
+(the input latch), s.106 (Math Genius 256K) and this section are their three
+results, merged and checked here. This one took Football Training VT03 and
+VT369 (52-54 NES fps since s.100) and World Wide Top Scorer VT03 (s.104).
+107a-d are the changes, in the order they were made; 107e the results.
+
+Where the cycles went. cycprof over the regression's speed keys from NES
+900 to 1400 put Football Training VT03's named work at 282K GBA cycles a NES
+frame, over the 280K of a GBA frame: band map mode's frame end about 36K
+(vt_bm_frame 22.4K, vt_bm_same 9.4K, vt_bm_cmp8 4.7K), sprite bank switches
+about 45K on average (each re-decoded pages, $2013 and $2014 holding the same
+source twice, copied all 16K to VRAM and re-rendered all 512 tiles to BG and
+OBJ), vt_build_16color_palette 9.2K on the VT03 cart and 12.3K with vt369_col
+on the VT369, and mapper 419's TK-8007 handlers about 17K. Top Scorer VT03's
+title is already speed-hacked; its VT timer interrupts end the timeslice
+about 30 times a frame, and each time one turn of the loop (two pad reads
+through the mapper 419 handlers) runs again.
+
+### 107a. Bank switches touch the changed pages; the palette build is skipped when unchanged
+
+vt_chr_sync_flush now copies and marks dirty only the 1K pages whose bank
+changed, while vt_render_run owns the tile writes (vt_render_owns():
+16-colour sprites, no BKEXTEN, no SPEVA, not VT369 enhanced; it must hold at
+this flush and at the last one, or the whole set is redone as before). The
+4bpp rebuild then sends only the rebuilt pages to VRAM (vt_chr4_copy_pages)
+and probes the rest as in any other frame, and vt_chr4_assemble copies a
+page whose source equals one it already assembled in the same call instead
+of decoding it again. s.99g's attempt at fewer page copies put 2bpp tiles on
+Aero Gyrodine's HUD; here the condition is that nothing else writes 2bpp
+tiles while vt_render_owns() holds, and Aero Gyrodine and Hex City X never
+take the path. vt_build_16color_palette is skipped (vt_pal_unchanged) only
+when $2010, palette RAM bytes 0-255, the DAC/console key and every GBA
+palette entry it writes (vt_pal_out) still hold its last build: the last
+check keeps the repair behaviour the s21b48 comment there warns about, since
+other writers of GBA palette RAM then force a rebuild.
+
+### 107b. 8-bit-bus 4bpp pages by bit-matrix merges
+
+vt_c2p_page8 decodes an 8-bit-bus 4bpp page (64 tiles from cart ROM) with
+shift-and-mask merges of whole words in registers instead of a table load per
+byte. It was checked equal on a host against the old decode on 10^6 random
+tiles, and vt_chr4_buf is byte-equal to main's at 8 NES frames on 13 carts.
+The assembly goes from 10.3K to 5.4K cycles a page set.
+
+### 107c. Band map mode's frame end
+
+vt_bm_frame reuses the last line scan when the scroll lines, BG0CNT lines
+and bands are unchanged (vt_bm_same_copy, which keeps a copy of the inputs
+in EWRAM), vt_bm_busy_rows does the row-skip test for every row in one ARM
+pass, and an already-tagged `one` frame skips the fill. The row decode
+itself gets the merges of 107b (vt_c2p_cells8): VRAM $6000-$FFFF is
+byte-equal to main's at 9 frames on both Football Training carts, Let's
+Count, Speed Type, both Top Scorers and Table Soccer VT03, and the decode of
+a round change goes from 51.6K to 29.7K. The s.104e spare rows go through the
+same decode.
+
+### 107d. Mapper 419
+
+A $4016 write with no TK-8007 clock edge skips vt_tk_write4016 (a pad strobe
+only), read_tk4xxx sends $4016 straight to joy0_R (made global in io.s), the
+handlers' address tests use immediates instead of literal loads, and
+tk_status is always inlined (3.2K less on the title-to-game stretch).
+
+Tried and dropped: vt_bm_frame compiled as ARM (6K slower; it runs from
+cart ROM, where Thumb wins, as in s.99a), an inline-asm ldm compare (no
+gain: the compares are bound by EWRAM reads, ~25 cycles a word), a
+TK-aware idle-loop simulator (no effect), nametable dirty rows through the
+BG-cache ring (about 3.6K less, no fps change on Football Training VT369,
+not worth its risk), and copying the OBJ slots at the rebuild to avoid the
+mixed sprite frame after a bank switch (the reference window score did not
+improve).
+
+What is left in Football Training's play: vt_bm_busy_rows 11K and
+vt_bm_same_copy 9K (EWRAM-bound compares), scale75_even_loop 7.5K (the HBlank
+DMA set-up, left alone), the mapper 419 handlers about 13K, then the 6502
+core. The remaining dips are scene changes: band map row decodes (25-39K a
+frame) and the game streaming ADPCM to the TK-8007 (about 40K a frame of
+handler work). Football Training VT369 runs 60 in steady play; its dips are
+transitions and the sound HLE (vt369_adpcm3_run about 10K).
+
+Memory. IWRAM `__bss_end__` is unchanged. EWRAM `__end__` grows by 2180
+bytes (the line-scan copy and vt_pal_out): 0x02011C38 to 0x020124BC on the
+agent's build_pvt core, 0x020124D8 merged (build_pvt) and 0x020124E4
+(devkitARM). The heap end is about 0x0203A9EC on these carts, so the room
+after BUFFER3 for a state drops from 36260 to about 34096 bytes; a state was
+saved from the L+R menu on the merged core (Football Training VT03, gbaplay
+driving the menu: "Save state: <NEW>", 4544 bytes compressed, 24520 free),
+so state_buffers_fit still passes there.
+
+### 107e. The merge, a stale lent slot, and the results
+
+The three agents' branches were merged here (s.105, s.106, s.107; their
+guide sections had all been numbered 105). The first full run on the merge
+(regress_out/s107) had 4 FAILs. Table Soccer VT03's title lost 1.27 (build_pvt)
+and 1.96 (devkitARM) at every menu frame to garbage in its top three GBA
+lines, although 107's branch alone scored +0.66 there and s.106's branch
+alone equal to main: an interaction. Its top band is drawn from split slot 2,
+the primary's unused pattern half lent out (vt_blk_lent 2, char base 1),
+and pages 5 and 7 of that slot kept 2bpp tiles that render_tiles_2_loop wrote
+at NES 5 (ftwatch on 0x06004A80); main re-assembles the slot in that frame.
+vt_split_repair notices a 2bpp stomp of slot 2 through one probe word per
+page. While every bank switch marked all 512 tiles dirty, the whole half was
+re-rendered and the probe always hit; with 107a marking only the changed
+pages, a render of part of a page can miss it, and which part depends on
+timing and layout, hence the interaction. vt_render_run's bit-31 call (made
+after every 2bpp render) now sets vt_split_stomp2 when the run lies in the
+lent half, and vt_split_repair rebuilds the slot whatever its probes say:
+exact, since the renderer reports its own write. Table Soccer VT03 then
+scores 98.44 on its menus, +0.66 over main (a one-line artefact on main's
+title is gone), and World Wide Top Scorer VT369's SELECT TEAM, whose flags
+showed stale tiles on main (a black bar across Argentina's, black squares on
+Italy's and France's), now draws them correctly (176 pixels at NES 60-400).
+
+Star Ally VT03's play reference at NES 1000 drops 1.30, and the regression's
+window around it (NES 992-1008) goes 98.68 to 98.24, so it stayed a FAIL. The
+window on four cores: main 98.68, s.106 alone 98.68, 107 alone 98.29, the
+merge 98.24, so it is 107. Star Ally runs BKEXTEN, so of 107 only the page
+dedupe, the faster assembly and the palette skip run there, and the palette
+skip off scores lower still over the window (98.35). NES RAM is main's on all
+801 frames from 600 to 1400, the mean over 201 reference frames (600-1400,
+every 4th) is 98.34 against main's 98.35 (13 frames worse by more than 0.5,
+16 better), and the frame at NES 1000 differs in its spinning enemy sprites,
+shown one step of animation off: the sprite tiles reach VRAM on another GBA
+frame. NES 1000 already swung by +-1.17 there in s.97-s.104. The user chose to
+accept it as a display-phase swing: carts.json gives Star Ally VT03
+ref_drift_from 1000 (the key's rule, reused; its note says why).
+
+regress.py against main (7d00ddc), 33 carts on both toolchains
+(regress_out/s107b, with Star Ally VT03's rows from s107c after the
+carts.json entry): 0 FAIL, 21 WARN, 45 PASS.
+
+Speed (NES fps over 50 s, build_pvt and devkitARM): Football Training VT03
+54.22 to 58.48 and 54.37 to 58.70, worst second 30 to 42 and 28 to 43;
+Football Training VT369 52.37 to 57.80 and 52.48 to 57.91, its worst second
+31 to 26 and 34 to 24 because the faster core reaches a later change of round
+inside the session; Math Genius 256K 48.59 to 60.00 and 48.43 to 60.00 (s.106);
+World Wide Top Scorer VT03 56.89 to 58.24 and 56.93 to 58.17, VT369 55.50 to
+56.20 and 55.70 to 56.04; Funny Coins 58.17 to 58.39 on both. Down: Math
+Genius 512K 58.00 to 57.61 on build_pvt (its sound-on drift, s.106c),
+Jumper 59.61 to 59.37 on devkitARM (its sound-on pair, swapped back and forth
+across sessions), Star Ally UM6578 58.93 to 58.72 on devkitARM (its drift);
+every other cart within 0.2.
+
+The WARNs. Football Training VT03 on both: the play reference at NES 1400
+-0.25 (its 151-frame window means 99.428 and 99.418) and the state at NES 1200
+(275 pixels), display phase after a CHR bank switch, NES RAM equal.
+Football Training VT369 on devkitARM: its worst second, as above. Table
+Soccer VT03 and Top Scorer VT369 on both: the pictures that improved, above;
+Top Scorer VT369's state also carries its carts.json stack bytes at NES 900.
+Top Scorer VT03 on both: NES 700 differs by 55 pixels, main's stray line by
+"USA" on SELECT TEAM gone (reference +0.14), and on build_pvt one more flicker
+frame at NES 655, the SELECT TEAM load in a long NES frame (open item 9).
+Sky Fighter on devkitARM: flicker frames with sound on 3 to 8, all at NES
+107, its long loading frame (open item 9, s.100d). Math Genius 512K, Jumper
+and Star Ally UM6578: the drift above (Jumper's reference swing at NES 1400
+-0.06 and its sound-on flicker as before). Star Ally VT03: the NES 1000
+swing above and its display-phase state frames. Time Pilot on both: its NES
+120 transition frame. VG Pocket on devkitARM: its launch race (NES 853-901).
+Zuma on devkitARM: reference -0.13 and +0.13 at play 700 and 1400, sound-on
+drift.
+
+Checks: the smoke ROMs pass on both toolchains, the RAM-address lint and the
+no-ROMs check are clean, the VT369 sound host test reports 0 failing, the 14
+diagnostic defines build (VT_NO_CPYLOOP added, s.106d's fix for
+VT_NO_JMPSKIP), and furb_cli's selftest reports 0 failures. No veneer lies in
+the overlay window on either toolchain. IWRAM `__bss_end__` 0x03007B48 on
+build_pvt and 0x03007B38 on devkitARM; EWRAM `__end__` 0x020124D8 and
+0x020124E4; a savestate saved from the menu on the merged core (107d's
+Memory paragraph).
+
+Not verified: real hardware; a savestate on every cart (one cart was
+saved); the IWRAM user stack on the merged core beyond s.106's Math Genius
+256K and 107's three carts (none of the merged code deepens it).
+

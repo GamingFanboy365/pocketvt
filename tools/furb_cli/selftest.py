@@ -72,6 +72,15 @@ ram, _ = run(rom, '--input', '0-30:p1:A+Start;0-30:p2:Right')
 check('port 1 standard pad (A+Start)', ram and [b & 1 for b in bits(ram, 0x300, 8)] == [1, 0, 0, 1, 0, 0, 0, 0])
 check('port 2 standard pad (Right)', ram and [b & 1 for b in bits(ram, 0x340, 8)] == [0, 0, 0, 0, 0, 0, 0, 1])
 
+# --input-latch: this ROM reads its pad in the NMI (line 241).  Frame 10 starts at
+# line 240, so its input reaches that read at once by default; latched on the
+# pre-render line (PocketVT's point) the NMI of frame 10 still sees frame 9's pad.
+ram10, _ = run(rom, '--input', '10-30:A', dump=10)
+ram11, _ = run(rom, '--input', '10-30:A', '--input-latch', 'prerender', dump=11)
+ram10p, _ = run(rom, '--input', '10-30:A', '--input-latch', 'prerender', dump=10)
+check('--input-latch nmi: A read in frame 10', ram10 and ram10[0x300] & 1 == 1)
+check('--input-latch prerender: A read in frame 11', ram11 and ram10p and ram11[0x300] & 1 == 1 and ram10p[0x300] & 1 == 0)
+
 # Four Score: reads 1-8 pad 1, 9-16 pad 3, 17-24 signature ($4016: 0x10 at read 20)
 ram, _ = run(rom, '--device', 'port1=fourscore', '--input', '0-30:p1:B;0-30:p3:Up')
 seq = [b & 1 for b in bits(ram, 0x300, 24)] if ram else []
