@@ -1460,6 +1460,15 @@ extern volatile u8 vt_blk_lent;
  * four 2bpp ground tiles for good once the order of the vblank's work moved
  * (guide s.97).  Marked pages are copied whatever the probes say. */
 EWRAM_BSS u8 vt_bg2_stomp;
+/* s.107: a 2bpp render (render_recent_tiles) wrote tiles in the pattern half
+ * lent to split slot 2 (vt_render_run's bit-31 call).  vt_split_repair
+ * rebuilds the slot then.  Its probe (one word per page that a 2bpp tile
+ * cannot match) only sees stomps that cover that word: after a bank switch
+ * marked every tile dirty, the whole half was re-rendered and always
+ * covered it, but a render of some tiles of a page (s.107's flush marks the
+ * changed pages only) left Table Soccer VT03's title band with 2bpp tiles
+ * for good. */
+EWRAM_BSS u8 vt_split_stomp2;
 __attribute__((target("arm"), noinline))
 static void vt_chr4_copy_to_vram(void)
 {
@@ -1599,6 +1608,7 @@ int vt_render_run(u32 run)
     const u32 end = (run >> 16) & 0x7FFFu;
     if (run & 0x80000000u) {
         vt_bg2_stomp |= (u8)((2u << ((end - 1u) >> 6)) - (1u << (t >> 6)));
+        if ((t >> 8) == (u32)vt_blk_lent - 1u) vt_split_stomp2 = 1;   /* s.107 */
         return 0;
     }
     if (!vt_active || ewram_owner_is_sram || vt_bkexten_live || vt369_enh) return 0;
@@ -3747,6 +3757,11 @@ static void vt_split_repair(void)
     for (int s = 0; s < VT_NSLOT; s++) {
         if (!vt_split_valid[s]) continue;
         if (s == 2 && !vt_blk_lent) continue;
+        if (s == 2 && vt_split_stomp2) {   /* s.107: rendered over, wherever the probes sit */
+            vt_split_stomp2 = 0;
+            vt_split_build(s, vt_split_key[s]);
+            continue;
+        }
         const volatile u32 *base = (const volatile u32 *)(0x06000000u + vt_split_cbase(s) * 0x4000u);
         for (int p = 0; p < 4; p++) {
             u16 off = vt_split_sig[s][p];
