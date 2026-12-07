@@ -112,6 +112,16 @@ vt_patch_optable:
     str     r0, [r4, #(0x6C * 4)]
 #endif
 
+#ifndef VT_NO_CPYLOOP
+    @ s.106: STA ($nn),Y runs copy loops natively (vt_cpyloop.c): the
+    @ overlay's vto_sta in IWRAM when it is in (loadcart.c vt_ovl_sta)
+    ldr     r0, =vt_ovl_sta
+    ldr     r0, [r0]
+    cmp     r0, #0
+    ldreq   r0, =vt_sta_iiy
+    str     r0, [r4, #(0x91 * 4)]
+#endif
+
     ldmfd   sp!, {r4, pc}
 
 
@@ -299,3 +309,53 @@ op_vt_jmp_ind_go:
     b_long  _6C                 @ tail-call original JMP ind
 
 #endif
+
+@ ============================================================================
+@ s.106: vt_sta_iiy -- STA ($nn),Y on a VT cart (op_table, the byte that
+@ decodes to $91; vt_patch_optable) while the IWRAM overlay is out; with it
+@ in, vto_sta (vt_ovl.s) runs the same first checks from IWRAM and comes to
+@ vt_sta_iiy_go.  Not followed by INY, or followed by INY and an operand
+@ byte within VT_CPY_MIN above Y (a CPY #n loop with few turns left, which
+@ the interpreter runs quicker, or the end of a BNE loop): _91.  Otherwise
+@ vt_cpy_c (vt_cpyloop.c) checks for a copy loop LDA ($zs),Y / STA ($zd),Y /
+@ INY / [CPY #n] / BNE|BCC and runs the turns that fit in the timeslice;
+@ then this goes on at the opcode vt_cpy_c leaves m6502_pc on (the LDA, or
+@ the one after the loop) with cycles >= 0, as a handler's fetch would.  If
+@ it is no such loop, _91.  In ROM: IWRAM has no room, and this runs once per
+@ loop entry.  The C runs on the EWRAM stack, as the mapVT.s trampolines do.
+@ ============================================================================
+VT_CPY_MIN = 16                     @ vt_ovl.s has its own copy
+    .text
+    .align 2
+    .global vt_sta_iiy, vt_sta_iiy_go
+vt_sta_iiy:
+    ldrb    r1, [m6502_pc, #1]
+    ldr     r1, [m6502_optbl, r1, lsl#2]
+    ldr     r2, =_C8
+    cmp     r1, r2
+    ldrne   pc, =_91
+    ldrb    r1, [m6502_pc, #3]
+    rsb     r1, m6502_y, r1, lsl#24
+    cmp     r1, #(VT_CPY_MIN + 1) << 24
+    ldrlo   pc, =_91
+vt_sta_iiy_go:
+    ldr     r12, =vt_cpy_r
+    stmia   r12, {r3, r5, r7, r8, r9}   @ nz, A, Y, cycles, pc
+    mov     r0, m6502_mmap
+    mov     r1, m6502_optbl
+    mov     r2, cpu_zpage
+    mov     r3, r12
+    mov     r12, sp
+    cmp     r12, #0x03000000
+    ldrhs   sp, =vt_ewram_stack_top
+    stmfd   sp!, {r12, lr}
+    bl      vt_cpy_c
+    ldmfd   sp!, {r12, lr}
+    mov     sp, r12
+    ldr     r12, =vt_cpy_r
+    ldmia   r12, {r3, r5, r7, r8, r9}
+    cmp     r0, #0
+    ldreq   pc, =_91
+    ldrb    r0, [m6502_pc], #1
+    ldr     pc, [m6502_optbl, r0, lsl#2]
+    .ltorg

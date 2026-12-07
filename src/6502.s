@@ -27,6 +27,7 @@
 	.global frametotal
 
 	.global GLOBAL_PTR_BASE
+	.global _91, _B1, _C0, _C8	@ s.106: vt_cpyloop.c checks op_table against them
 
 	.global rommap
 	

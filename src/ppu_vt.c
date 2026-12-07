@@ -2141,8 +2141,13 @@ static inline u32 vt_bk_eva(u32 attr)
 }
 
 /* s.93: noinline keeps it (and vt_bk_slot_fill) out of vt_bk_write_cell,
- * which lives in IWRAM: only the LUT-hit path needs to be there. */
-__attribute__((noinline))
+ * which lives in IWRAM: only the LUT-hit path needs to be there.  s.106:
+ * long_call, so the IWRAM caller loads the address instead of using a
+ * linker veneer: ld put that veneer at the end of .iwram, inside the VT
+ * overlay's window (vt_ovl.s), 4-8 bytes past the blob's end; a longer blob
+ * overwrote it and BKEXTEN carts hung (check_globals.py now refuses a
+ * veneer there). */
+__attribute__((noinline, long_call))
 static int vt_bk_slot_get(u32 page, u32 attr)
 {
     u32 key  = ((page << 2) | attr) + 1u;          // biased; see note above
