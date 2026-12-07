@@ -1293,6 +1293,38 @@ static u32 vt_chr4_stale(void)
     return m;
 }
 
+/* s.105: one 2K page of 8-bit-bus 4bpp tiles (64 tiles from cart ROM at
+ * src, word aligned) as GBA 4bpp rows, by bit-matrix merges in registers
+ * instead of 32 vt_spread loads a tile: each half tile's four plane words
+ * (one byte a row) are merged at 1, 2 and 4 bits into the GBA nibble order
+ * (pixel 0 = bit 7 of a plane byte), then transposed at 8 and 16 bits from
+ * plane words to row words.  Output equal to the vt_spread rows below
+ * (host-checked on 10^6 random tiles); about half the cycles from cart ROM.
+ * The masks are pinned to registers so the tile loop never spills. */
+__attribute__((target("arm"), noinline))
+static void vt_c2p_page8(const u8 *cbase, u32 src, u32 mask, u32 *gw)
+{
+    u32 m1 = 0x55555555u, m2 = 0x33333333u, m4 = 0x0F0F0F0Fu, m8 = 0x00FF00FFu;
+    __asm__("" : "+r"(m1), "+r"(m2), "+r"(m4), "+r"(m8));
+    for (u32 *end = gw + 64 * 8; gw != end; src += 32) {
+        const u32 *w = (const u32 *)(cbase + (src & mask));
+        for (u32 hh = 0; hh < 2; hh++, gw += 4) {
+            u32 A = w[hh], C = w[hh + 2], E = w[hh + 4], H = w[hh + 6], x;
+            x = ((A >> 1) ^ C) & m1; C ^= x; A ^= x << 1;
+            x = ((E >> 1) ^ H) & m1; H ^= x; E ^= x << 1;
+            x = ((A >> 2) ^ E) & m2; E ^= x; A ^= x << 2;
+            x = ((C >> 2) ^ H) & m2; H ^= x; C ^= x << 2;
+            x = ((H >> 4) ^ E) & m4; E ^= x; H ^= x << 4;
+            x = ((C >> 4) ^ A) & m4; A ^= x; C ^= x << 4;
+            x = ((E >> 8) ^ A) & m8; A ^= x; E ^= x << 8;
+            x = ((H >> 8) ^ C) & m8; C ^= x; H ^= x << 8;
+            x = (H ^ (E >> 16)) << 16; H ^= x >> 16; E ^= x;
+            x = (C ^ (A >> 16)) << 16; C ^= x >> 16; A ^= x;
+            gw[0] = E; gw[1] = A; gw[2] = H; gw[3] = C;
+        }
+    }
+}
+
 // Tight, fast 4bpp tile assembler using the spread table.  s.99g: the pages
 // in `pages` only (bit p = 2K page p).
 __attribute__((target("arm"), noinline))
@@ -1339,6 +1371,14 @@ static void vt_chr4_assemble(u32 pages)
              * which read 32 bytes a tile one at a time (~2K cycles a tile).
              * Not under BKEXTEN: see vt_bk_late. */
             u32 *gw = (u32 *)g;
+            if (!wide16) {             /* s.105 */
+                vt_c2p_page8(cbase, src_base, mask, gw);
+                for (u32 i = 0; i < 512; i++)
+                    if (gw[i] & 0xCCCCCCCCu) { sig = (u16)i; break; }
+                g += 2048;
+                vt_chr4_sigoff[p] = sig;
+                continue;
+            }
             for (int t = 0; t < 64; t++, src_base += 32, gw += 8) {
                 const u32 *w = (const u32 *)(cbase + (src_base & mask));
                 u32 a = w[0], b = w[1], c = w[2], d = w[3], e = w[4], f = w[5], h = w[6], k = w[7];
