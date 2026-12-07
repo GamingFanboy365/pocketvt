@@ -131,8 +131,18 @@ section of the change. Paste the report's table into the PR.
   two correct cores: confirm with -DVT_NO_SPEEDHACK builds (s.97e). Always build them into a SEPARATE build dir and
   verify the shipping tree is clean afterwards.
 
-## Current state (after s.104)
-See MAINTAINERS_GUIDE.md s.104 (World Wide Top Scorer, VT03 419.0 and VT369
+## Current state (after s.105)
+See MAINTAINERS_GUIDE.md s.105 (Math Genius 256K 48.6 -> 60 NES fps: its
+NMI copies 896 bytes ROM -> RAM a frame with LDA ($zs),Y / STA ($zd),Y / INY
+/ [CPY #n] / BNE|BCC; on VT carts STA ($nn),Y is vto_sta (overlay) /
+vt_sta_iiy (ROM), and vt_cpy_c (vt_cpyloop.c) runs such a loop natively,
+turn by exact cycle cost, only the turns that fit in the timeslice, leaving
+the rest to the interpreter at the LDA; loops with <= 16 turns left stay
+interpreted; -DVT_NO_CPYLOOP turns it off. A linker veneer
+(__vt_bk_slot_get_veneer) sat inside the overlay window and a longer blob
+hung the BKEXTEN carts: vt_bk_slot_get is long_call, check_globals.py
+refuses a veneer there, the blob fills the build_pvt window exactly),
+s.104 (World Wide Top Scorer, VT03 419.0 and VT369
 256.13, reported with a garbled goalkeeper and texts: 4bpp sprites took the
 bottom CHR bank band's banks. vt_bands_frame_end snapshots the frame's bands
 (vt_sb_*, published with the PIX16EN lines); a sprite whose band reads a page
@@ -348,7 +358,8 @@ states, sound) and s.77-78 (raster-split slots, speed).
   45-60, menus 60, a ~1 s dip to ~20 at a change of round; 31-33 before s.99g);
   s.102: Math Genius 512K 57.7 (33-35 before), 256K 48.7 (24-26; the game's
   copy loop at $C530 and its 6502 code in EWRAM: 633 tile slots evict the
-  VRAM PRG copy).
+  VRAM PRG copy); s.105: 256K 60.0 (copy loops native), Fire Fighter 60 in
+  the regression session and in play.
 - Frame pacing (s.87a): every GBA vblank is a credit, every NES frame spends
   one; the frame end waits only without credit (vt_vsync_ahead). Speed probes
   can show 61-62 while a slow stretch is made up; the average stays 60.
@@ -442,11 +453,14 @@ states, sound) and s.77-78 (raster-split slots, speed).
   every test ROM boots through the real BIOS (`compare_furb.py --bios
   reference/gba_bios.bin`, BIOS supplied by the user, gitignored).
 - IWRAM overlay (s.96): the IWRAM code of konami.o, map023771.o, map1.o,
-  map4.o and map9.o sits at __iwram_ovl_start-__iwram_ovl_end (1388 bytes);
-  on a VT cart loadcart.c (iwram_ovl_select) puts src/vt_ovl.s there (1368
-  bytes since s.97, 20 free on the devkitARM link; position-independent ARM,
-  a link ASSERT checks the fit) and sets vt_ovl_swap / vt_ovl_dec48 /
-  vt_ovl_fend / vt369_mixp / vt_ovl_jmp; any other cart gets the mapper code
+  map4.o and map9.o sits at __iwram_ovl_start-__iwram_ovl_end (1372 bytes
+  on build_pvt since s.105); on a VT cart loadcart.c (iwram_ovl_select) puts
+  src/vt_ovl.s there (1372 bytes since s.105: NO room left on build_pvt, 4
+  expected on devkitARM; position-independent ARM, a link ASSERT checks the
+  fit; ld's veneers land in this window, so IWRAM code calling ROM must use
+  long_call: check_globals.py refuses a veneer there, s.105b) and sets
+  vt_ovl_swap / vt_ovl_dec48 / vt_ovl_fend / vt369_mixp / vt_ovl_jmp /
+  vt_ovl_sta; any other cart gets the mapper code
   back. NULL pointers mean the C versions run. Nothing a VT cart runs may live
   in those five objects' .iwram. -DVT369_DEC48_CHECK runs the IWRAM and C
   decoders side by side.

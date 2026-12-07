@@ -7813,3 +7813,118 @@ phase, and the Top Scorer state entries in carts.json. The smoke ROMs pass
 on both toolchains, the lint is clean, the 13 diagnostic defines build, and
 IWRAM `__bss_end__` stays 0x03007B48 on both (all new state is EWRAM_BSS).
 
+
+## 105. Math Genius 256K at 60: copy loops run natively
+
+Math Genius 256K (VT369, 256.13) ran at 48.6 NES fps (s.102). cycprof over
+the regression's speed keys (NES 900 on) put 345K GBA cycles in a NES frame,
+a third of it in one routine of the game's NMI ($C510): it maps $8000 with
+$4107/$4108 and copies 896 bytes from cart ROM to RAM $0900-$0C7F every
+frame, three pages with LDA ($3B),Y / STA ($3D),Y / INY / BNE and 128 bytes
+with the same loop closed by CPY #$80 / BCC. The interpreter spent ~145 GBA
+cycles a byte there (LDA ($nn),Y ~53, STA ($nn),Y ~48, INY ~18, the branch
+~26; the 6502 code runs from EWRAM, s.102): ~130K cycles a NES frame. The
+rest of the frame was the game's other work, the NMI and the enhanced
+picture, none of it larger than ~15K.
+
+### 105a. The copy loop in C
+
+On a VT cart op_table's STA ($nn),Y (the raw byte that decodes to $91) is
+vto_sta, an IWRAM front in the overlay (vt_ovl.s), or vt_sta_iiy in ROM
+when the overlay is out (6502_vt.s; vt_patch_optable installs it, so the
+encryption tables and the $4169 swaps carry it like any handler). Not
+followed by INY, or followed by INY and an operand byte within VT_CPY_MIN
+(16) above Y, it goes straight to _91: a CPY #n loop with few turns left
+runs quicker in the interpreter (Math Genius has ~70 two-turn loops a frame,
+Football Training a ten-turn one eight times a frame; with the threshold at
+8 Football Training VT03's frame was the same, the C costing what it saved).
+Otherwise vt_sta_iiy_go calls vt_cpy_c (vt_cpyloop.c, on the EWRAM stack),
+which takes the loop only when it is exactly
+
+    P:   LDA ($zs),Y      (op_table entry _B1)
+         STA ($zd),Y      (this one)
+         INY              (_C8)
+         [CPY #n]         (_C0)
+         BNE P | BCC P    (_D0/_D0y, _90/_90y; offset -7 or -9)
+
+with the source in cart ROM through a rom_Rx0 handler (one 8K bank, no
+side effects), the destination in CPU RAM through ram_W above the zero page
+(so the pointers cannot change) without a mirror wrap, the code not in the
+RAM it writes, no Y wrap before the exit, and neither idle-loop slot holding
+the branch. It finishes the current turn (STA, INY, CPY, branch), then runs
+whole turns while each one ends with `cycles` >= 0, which is when the
+interpreter's check after every instruction lets it go on, and the final
+turn whose branch falls through. Turns cost what the handlers charge: LDA 5
+(+1 when the low byte of the pointer plus Y crosses a page), STA 6, INY 2,
+CPY 2, a taken branch 3 (+1 across a page of the ARM pointers, as _D0 and
+_90 compute it), a branch not taken 2, all at vt_cpu_x3's rate. The turns
+that fit are counted with one division and copied a word at a time where
+source and destination agree mod 4 (newlib's memcpy went a byte at a time,
+~19 cycles a byte). The registers come back as the last INY or CPY left
+them (A the last byte, m6502_nz, C for the CPY forms) and the stub
+dispatches the next opcode (the LDA, or the one after the loop) without a
+charge, as a handler's fetch does with cycles >= 0. A turn that does not
+fit is left to the interpreter at the LDA, so every timeslice ends where it
+did. There is no new machine state (vt_cpy_r is the stub's scratch), so
+nothing goes into VTST. -DVT_NO_CPYLOOP (in CI's diagnostic list) leaves
+op_table's $91 alone.
+
+Cost now: ~4.5 cycles a byte for the copy, ~1.2K a call of vt_cpy_c (Thumb
+from ROM; ~7 calls a frame), ~6.5K a frame for the small loops' STA in _91
+as before. A first version did the turns one by one in C (~120 cycles a
+byte), and a version with the whole prefilter in ROM cost ~140 cycles per
+two-turn-loop STA (~19K a frame): ROM code runs at ~4-10 cycles an
+instruction here.
+
+### 105b. A linker veneer inside the overlay window
+
+vto_sta needed 52 bytes of IWRAM. vto_fend now does a word a turn with the
+set bits already in both halves (vt369_frame_end passes set * 0x10001),
+~40 bytes smaller and ~600 cycles a NES frame slower on the enhanced VT369
+carts. The first build with the longer blob hung Jewel Master VT03, Sky
+Fighter VT09 and VG Pocket within 15 NES frames: ld had put
+__vt_bk_slot_get_veneer (vt_bk_write_cell, IWRAM Thumb, calling
+vt_bk_slot_get in ROM) at the end of .iwram, which is inside
+__iwram_ovl_start..__iwram_ovl_end, 4 bytes past the old blob's end on
+build_pvt (8 on devkitARM): the old blob stopped short of it by luck, and
+only the BKEXTEN carts call it. vt_bk_slot_get is long_call now, so the veneer
+is gone (and the window 16 bytes smaller: 1372 on build_pvt, which the blob
+fills exactly, 1376 expected on devkitARM, not checked), and
+tools/check_globals.py fails the build_pvt link when a veneer lands in the
+window.
+
+### 105c. Results
+
+regress.py against main (7d00ddc), build_pvt only, on Math Genius 256K and
+512K, Fire Fighter VT369, Funny Coins, Sky Fighter, Jumper and Tent:
+
+| Cart | Toolchain | Verdict | ref | speed | state |
+|---|---|---|---|---|---|
+| Math_Genius_512K | pvt | WARN | PASS | WARN | PASS |
+| Fire_Fighter_VT369 | pvt | PASS | PASS | PASS | PASS |
+| Funny_Coins | pvt | PASS | PASS | PASS | PASS |
+| Jumper_SMB_hack | pvt | PASS | PASS | PASS | PASS |
+| Math_Genius_256K | pvt | PASS | PASS | PASS | PASS |
+| Sky_Fighter | pvt | PASS | PASS | PASS | PASS |
+| Tent | pvt | PASS | PASS | PASS | PASS |
+
+Math Genius 256K: 48.59 to 60.00 NES fps, worst second 48 to 60; its
+pictures stay 100.00 at every reference frame, and with -DVT369_SND_OFF its
+NES RAM is main's byte for byte at NES 200-2400 (ten frames), also on a
+build that forces the ROM stub (vt_ovl_sta NULL) and on -DVT_NO_CPYLOOP.
+Its profile: 345K to ~240K cycles of work a NES frame, the rest waiting.
+Math Genius 512K's WARN (58.00 to 57.63) is its sound-on drift: it never
+reaches vt_cpy_c, and with the speed keys moved 2 or 5 NES frames both
+cores run 57.77 and 58.04. Fire Fighter VT369 runs 60.00 on main already,
+in this session and in a second one with every direction and A/B over
+3000 GBA frames (s.89's 54-60 is out of date); nothing in it was changed.
+cycprof over all 33 carts (NES 900 on, speed keys): only Math Genius 256K,
+Speed Type (~0.8K a frame in the C) and Tent (never past the prefilter)
+reach vt_cpy_c. IWRAM `__bss_end__` stays 0x03007B48; Math Genius 256K's
+lowest user stack over 100M steps is 0x03007C08.
+
+Not verified: the devkitARM build (the overlay window size there, the
+veneer check is only in build_pvt.sh), and the state check on the carts
+outside the list above, in particular the BKEXTEN carts after the long_call
+change (they boot and run past NES 500 on build_pvt) and Speed Type, the
+one other cart whose loops run natively.

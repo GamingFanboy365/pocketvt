@@ -1167,7 +1167,7 @@ void vt369_frame_end(void)
     vt369_frame_rows();                    /* s.102: before the colour bits below (they leave the screen base alone) */
     u16 *b = (u16 *)_bg0cntbuff;
     const u16 set = vt369_bpp8() ? 0x0080 : 0;
-    if (vt_ovl_fend && !((u32)b & 3)) { vt_ovl_fend(b, set); return; }
+    if (vt_ovl_fend && !((u32)b & 3)) { vt_ovl_fend(b, set * 0x10001u); return; }   /* s.105: set in both halves */
     for (int i = 0; i < 240; i++) b[i] = (u16)((b[i] & ~0x008C) | set);
 }
 
