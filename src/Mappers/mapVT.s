@@ -486,7 +486,12 @@ read_vt4xxx:
 read_tk4xxx:
     ldr     r1, =0x4017
     cmp     r12, r1
-    bne     read_vt4xxx
+    beq     1f
+    sub     r1, r1, #1               @ s.105: $4016 straight to the pad (as
+    cmp     r12, r1                  @ read_vt4xxx -> IO_R would; the games
+    ldreq   pc, =joy0_R              @ read it 16 times a pad poll)
+    b       read_vt4xxx
+1:
     ldr_    r0, joy1serial
     mov     r1, r0, asr #1
     and     r0, r0, #1
@@ -508,6 +513,14 @@ write_tk4xxx:
     ldr     r1, =0x4016
     cmp     r12, r1
     bne     write_vt4xxx
+    @ s.105: bit 2 equal to the chip's clock (vt_tk_4017 bit 3 = NOT clock)
+    @ is no edge, and vt_tk_write4016 would change nothing: the pads' strobe
+    @ (1 then 0) costs the stock handler only
+    ldr     r1, =vt_tk_4017
+    ldrb    r1, [r1]
+    eor     r1, r1, r0, lsl #1
+    tst     r1, #8
+    ldrne   pc, =IO_W
     stmfd   sp!, {r0, r12, lr}
     bl      vt_tk_write4016          @ r0 = value
     ldmfd   sp!, {r0, r12, lr}
